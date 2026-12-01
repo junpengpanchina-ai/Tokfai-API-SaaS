@@ -1,16 +1,27 @@
 import type { Context } from "hono";
 
-import { decryptSecret } from "../auth/keyEncryption.js";
 import { maskApiKeyId } from "../auth/apiKey.js";
-import { ApiError } from "../errors.js";
+import {
+  classifyReveal,
+  ownershipDecision,
+  planOwnerRebind,
+  recoveryError,
+  type ApiKeyRecoveryRow,
+  type RecoveryError,
+} from "../auth/apiKeyRecovery.js";
+import { env } from "../env.js";
+import { ApiError, type ErrorType } from "../errors.js";
 import { log } from "../logger.js";
-import { isSupabaseAdminConfigured, supabaseAdmin } from "../supabase.js";
-import { apiKeysAdminConfigError, revokeApiKeyRow } from "../lib/apiKeysDb.js";
-import type { ApiKeyRow, AuthedUser } from "../types.js";
+import { isSupabaseAdminConfigured } from "../supabase.js";
+import {
+  apiKeysAdminConfigError,
+  commitApiKeyVerifierPatch,
+  findApiKeyForRecovery,
+  revokeApiKeyRow,
+} from "../lib/apiKeysDb.js";
+import type { AuthedUser } from "../types.js";
 
-type ApiKeyOwnerRow = Pick<ApiKeyRow, "id" | "prefix" | "key_id">;
-
-const RESERVED_ROUTE_IDS = new Set(["revoke", "reveal"]);
+const RESERVED_ROUTE_IDS = new Set(["revoke", "reveal", "rebind"]);
 
 function authedUser(c: { get: (key: never) => unknown }): AuthedUser {
   return c.get("user" as never) as AuthedUser;
@@ -45,51 +56,41 @@ export async function readApiKeyId(c: Context): Promise<string> {
   return "";
 }
 
-function requireAdminClient() {
+function errorTypeForStatus(status: number): ErrorType {
+  if (status === 401 || status === 403) return "auth_error";
+  if (status === 404) return "not_found";
+  if (status >= 500) return "server_error";
+  return "invalid_request_error";
+}
+
+function throwRecovery(spec: RecoveryError): never {
+  throw new ApiError({
+    status: spec.status,
+    message: spec.publicMessage,
+    publicMessage: spec.publicMessage,
+    code: spec.code,
+    type: errorTypeForStatus(spec.status),
+  });
+}
+
+async function loadRecoveryRow(
+  actorUserId: string,
+  identifier: string
+): Promise<ApiKeyRecoveryRow> {
   if (!isSupabaseAdminConfigured()) {
     throw apiKeysAdminConfigError();
   }
-  return supabaseAdmin();
-}
-
-async function resolveApiKeyOwnerRow(
-  userId: string,
-  identifier: string
-): Promise<ApiKeyOwnerRow | null> {
-  const sb = requireAdminClient();
-  const baseSelect = "id, prefix, key_id";
-
-  const byId = await sb
-    .from("api_keys")
-    .select<string, ApiKeyOwnerRow>(baseSelect)
-    .eq("id", identifier)
-    .eq("user_id", userId)
-    .maybeSingle();
-
-  if (byId.error) {
+  const { data, error } = await findApiKeyForRecovery(identifier);
+  if (error) {
     throw ApiError.internal(
-      `Failed to resolve API key: ${byId.error.message}`,
+      `Failed to resolve API key: ${error.message}`,
       "api_key_resolve_failed"
     );
   }
-  if (byId.data) return byId.data;
-
-  const byKeyId = await sb
-    .from("api_keys")
-    .select<string, ApiKeyOwnerRow>(baseSelect)
-    .eq("key_id", identifier)
-    .eq("user_id", userId)
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  if (byKeyId.error) {
-    throw ApiError.internal(
-      `Failed to resolve API key: ${byKeyId.error.message}`,
-      "api_key_resolve_failed"
-    );
-  }
-  return byKeyId.data;
+  const access = ownershipDecision(actorUserId, data);
+  if (access === "missing") throwRecovery(recoveryError("api_key_not_found"));
+  if (access === "forbidden") throwRecovery(recoveryError("api_key_forbidden"));
+  return data!;
 }
 
 export async function revokeApiKey(c: Context, id: string) {
@@ -98,16 +99,7 @@ export async function revokeApiKey(c: Context, id: string) {
     throw ApiError.badRequest("Missing API key id.", "missing_api_key_id");
   }
 
-  const owner = await resolveApiKeyOwnerRow(user.id, id);
-  if (!owner) {
-    log.warn("revoke_api_key_failed", {
-      userId: user.id,
-      code: "api_key_not_found",
-      keyId: maskApiKeyId(id),
-      message: "API key not found for revoke.",
-    });
-    throw ApiError.notFound("API key not found.", "api_key_not_found");
-  }
+  const owner = await loadRecoveryRow(user.id, id);
 
   const revokedAt = new Date().toISOString();
   const { data, error } = await revokeApiKeyRow(owner.id, user.id, revokedAt);
@@ -156,51 +148,102 @@ export async function revealApiKey(c: Context, id: string) {
     throw ApiError.badRequest("Missing API key id.", "missing_api_key_id");
   }
 
-  const owner = await resolveApiKeyOwnerRow(user.id, id);
-  if (!owner) {
-    throw ApiError.notFound("API key not found.", "api_key_not_found");
-  }
-
-  const { data, error } = await requireAdminClient()
-    .from("api_keys")
-    .select<string, { encrypted_secret: string | null; revoked_at: string | null }>(
-      "encrypted_secret, revoked_at"
-    )
-    .eq("id", owner.id)
-    .eq("user_id", user.id)
-    .maybeSingle();
-
-  if (error) {
-    throw ApiError.internal(
-      `Failed to reveal API key: ${error.message}`,
-      "api_key_reveal_failed"
-    );
-  }
-  if (!data) {
-    throw ApiError.notFound("API key not found.", "api_key_not_found");
-  }
-  if (data.revoked_at) {
-    throw ApiError.forbidden(
-      "Revoked API keys cannot be revealed.",
-      "key_revoked"
-    );
-  }
-  if (!data.encrypted_secret) {
-    throw new ApiError({
-      status: 404,
-      message: "This key cannot be revealed. Please create a new one.",
-      code: "secret_unavailable",
-      type: "not_found",
+  const owner = await loadRecoveryRow(user.id, id);
+  const revealed = classifyReveal({
+    revokedAt: owner.revoked_at,
+    encryptedSecret: owner.encrypted_secret,
+    encryptionSecret: env.TOKFAI_KEY_ENCRYPTION_SECRET,
+  });
+  if (revealed.ok === false) {
+    log.warn("api_key_reveal_rejected", {
+      userId: user.id,
+      code: revealed.code,
+      keyId: maskApiKeyId(owner.id),
+      reason: revealed.logReason,
+      message: "API key reveal rejected.",
     });
+    throwRecovery(revealed);
   }
 
-  const secret = decryptSecret(data.encrypted_secret);
   return c.json({
     api_key: {
       id: owner.id,
-      secret,
+      secret: revealed.secret,
     },
-    secret,
+    secret: revealed.secret,
+  });
+}
+
+export async function rebindApiKey(c: Context) {
+  const user = authedUser(c);
+  const body = (await c.req.json().catch(() => null)) as
+    | { id?: unknown; key_id?: unknown; secret?: unknown; prefix?: unknown }
+    | null;
+  const secret = typeof body?.secret === "string" ? body.secret : "";
+  const id =
+    (typeof body?.id === "string" && body.id.trim()) ||
+    (typeof body?.key_id === "string" && body.key_id.trim()) ||
+    "";
+
+  if (typeof body?.secret !== "string") {
+    throwRecovery({
+      ...recoveryError("key_format_rejected"),
+      formatReason: "empty",
+    });
+  }
+  if (!id || RESERVED_ROUTE_IDS.has(id)) {
+    throw ApiError.badRequest("Missing API key id.", "missing_api_key_id");
+  }
+
+  const owner = await loadRecoveryRow(user.id, id);
+  const plan = planOwnerRebind({
+    row: owner,
+    presentedKey: secret,
+    currentPepper: env.TOKEN_PEPPER,
+    currentEncryptionSecret: env.TOKFAI_KEY_ENCRYPTION_SECRET,
+  });
+  if (plan.ok === false) {
+    log.warn("api_key_rebind_rejected", {
+      userId: user.id,
+      code: plan.code,
+      keyId: maskApiKeyId(owner.id),
+      formatReason: plan.formatReason,
+      message: "API key rebind rejected.",
+    });
+    throwRecovery(plan);
+  }
+
+  if (plan.changed) {
+    const written = await commitApiKeyVerifierPatch({
+      id: owner.id,
+      userId: user.id,
+      expectedHash: owner.hash,
+      patch: plan.patch,
+    });
+    if (!written.ok) {
+      log.warn("api_key_rebind_rejected", {
+        userId: user.id,
+        code: written.code,
+        keyId: maskApiKeyId(owner.id),
+        message: "API key rebind was not written.",
+      });
+      throwRecovery(
+        written.code === "not_found"
+          ? recoveryError("api_key_not_found")
+          : recoveryError("key_material_conflict")
+      );
+    }
+  }
+
+  return c.json({
+    ok: true,
+    proof: plan.proof,
+    changed: plan.changed,
+    api_key: {
+      id: owner.id,
+      key_id: owner.key_id,
+      prefix: owner.prefix,
+    },
   });
 }
 

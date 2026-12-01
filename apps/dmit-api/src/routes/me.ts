@@ -13,6 +13,7 @@ import {
 import {
   logCreateApiKeyFailed,
   readApiKeyId,
+  rebindApiKey,
   revealApiKey,
   revokeApiKey,
 } from "./apiKeyActions.js";
@@ -471,6 +472,11 @@ meRoutes.post("/api-keys", async (c) => {
     },
     201
   );
+});
+
+/** POST /v1/me/api-keys/rebind — owner submits one full key. Prefix is not proof. */
+meRoutes.post("/api-keys/rebind", async (c) => {
+  return rebindApiKey(c);
 });
 
 /** POST /v1/me/api-keys/reveal — explicit owner copy request. */

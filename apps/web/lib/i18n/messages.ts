@@ -944,6 +944,26 @@ export const messages = {
           "Create a new key to copy the full secret. Legacy keys that cannot be revealed must be replaced.",
         fullKeyUnavailable:
           "Full key is not available. Create a new key.",
+        errLegacyDecryptFailed:
+          "This API key was encrypted with a previous secret and cannot be copied. Your account, credits, and usage were not changed.",
+        errSecretUnavailable:
+          "This API key has no stored copy and cannot be revealed. Create a new key. Your account, credits, and usage were not changed.",
+        errKeyRevoked: "This API key has been revoked and cannot be copied.",
+        errForbidden: "You do not have permission to access this API key.",
+        errUnverified:
+          "The full API key could not be verified. A prefix match is not accepted, and this record was not changed.",
+        errConflict:
+          "Stored key material does not match this API key. Nothing was changed.",
+        errIdentityMismatch:
+          "This full API key does not belong to the selected record. Nothing was changed.",
+        errPrefixMismatch:
+          "This full API key does not match the stored prefix. Nothing was changed.",
+        errFullKeyRequired:
+          "Submit the complete API key. A prefix or key id alone is not accepted.",
+        errFormatRejected:
+          "The submitted API key format was rejected. Spaces, quotes, letter case, and display prefixes are left unchanged, and this record was not changed.",
+        errEncryptionUnavailable:
+          "API key copy is temporarily unavailable. Nothing was changed.",
         emptyTitle:
           "No API keys yet. Create your first key to start testing — the full secret is shown once, so copy it immediately.",
         emptyCreateFirst: "Create your first API key",
@@ -6589,6 +6609,21 @@ export const messages = {
         legacyKeyMessage:
           "请创建新密钥以复制完整 secret。无法揭示的旧密钥需替换。",
         fullKeyUnavailable: "完整密钥不可用，请创建新密钥。",
+        errLegacyDecryptFailed:
+          "这把密钥是用以前的加密密钥保存的，现在无法复制。账户、积分和用量没有改动。",
+        errSecretUnavailable:
+          "这把密钥没有可复制的密文。请新建一把密钥。账户、积分和用量没有改动。",
+        errKeyRevoked: "这把密钥已经吊销，不能再复制。",
+        errForbidden: "你没有权限访问这把密钥。",
+        errUnverified:
+          "完整密钥未能通过校验。只匹配前缀不算证明，这条记录没有改动。",
+        errConflict: "库里的密钥材料和这把密钥不一致。没有改动任何记录。",
+        errIdentityMismatch: "这把完整密钥不属于选中的记录。没有改动任何记录。",
+        errPrefixMismatch: "这把完整密钥和库里的前缀不一致。没有改动任何记录。",
+        errFullKeyRequired: "请提交完整密钥。只提供前缀或 key id 不会被接受。",
+        errFormatRejected:
+          "密钥格式不被接受。空格、引号、大小写和展示用前缀都不会被删掉，这条记录没有改动。",
+        errEncryptionUnavailable: "密钥复制暂时不可用。没有改动任何记录。",
         emptyTitle:
           "还没有 API 密钥。创建第一把密钥即可开始测试——完整 secret 仅展示一次，请立即复制。",
         emptyCreateFirst: "创建第一个 API Key",

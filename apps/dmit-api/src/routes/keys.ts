@@ -13,6 +13,7 @@ import {
 import {
   logCreateApiKeyFailed,
   readApiKeyId,
+  rebindApiKey,
   revealApiKey,
   revokeApiKey,
 } from "./apiKeyActions.js";
@@ -119,6 +120,10 @@ keyRoutes.post("/v1/keys", async (c) => {
     },
     201
   );
+});
+
+keyRoutes.post("/v1/keys/rebind", async (c) => {
+  return rebindApiKey(c);
 });
 
 keyRoutes.post("/v1/keys/:id/reveal", async (c) => {

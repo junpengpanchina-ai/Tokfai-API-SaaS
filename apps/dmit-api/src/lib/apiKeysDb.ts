@@ -1,5 +1,6 @@
 import type { PostgrestError } from "@supabase/supabase-js";
 
+import type { ApiKeyRecoveryRow, VerifierPatch } from "../auth/apiKeyRecovery.js";
 import { encryptSecretIfConfigured } from "../auth/keyEncryption.js";
 import type { NewApiKeyMaterial } from "../auth/apiKey.js";
 import { ApiError } from "../errors.js";
@@ -242,4 +243,161 @@ export async function revokeApiKeyRow(
     .eq("user_id", userId)
     .select("id, revoked_at")
     .maybeSingle();
+}
+
+const RECOVERY_SELECTS = [
+  "id, user_id, tenant_id, key_id, prefix, hash, encrypted_secret, can_reveal, revoked_at",
+  "id, user_id, key_id, prefix, hash, encrypted_secret, can_reveal, revoked_at",
+  "id, user_id, tenant_id, key_id, prefix, hash, encrypted_secret, revoked_at",
+  "id, user_id, key_id, prefix, hash, encrypted_secret, revoked_at",
+] as const;
+
+function missingColumn(error: PostgrestError | null, column: string): boolean {
+  if (!error) return false;
+  const msg = error.message.toLowerCase();
+  return msg.includes(column.toLowerCase()) && msg.includes("does not exist");
+}
+
+function asRecoveryRow(row: Record<string, unknown>): ApiKeyRecoveryRow {
+  return {
+    id: String(row.id),
+    user_id: String(row.user_id),
+    tenant_id: typeof row.tenant_id === "string" ? row.tenant_id : null,
+    key_id: String(row.key_id),
+    prefix: String(row.prefix),
+    hash: String(row.hash),
+    encrypted_secret:
+      typeof row.encrypted_secret === "string" ? row.encrypted_secret : null,
+    can_reveal: typeof row.can_reveal === "boolean" ? row.can_reveal : null,
+    revoked_at: typeof row.revoked_at === "string" ? row.revoked_at : null,
+  };
+}
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+async function selectRecovery(
+  filter: "id" | "key_id",
+  identifier: string
+): Promise<{ data: ApiKeyRecoveryRow | null; error: PostgrestError | null }> {
+  const sb = requireAdminClient();
+  let lastError: PostgrestError | null = null;
+  for (const columns of RECOVERY_SELECTS) {
+    let query = sb
+      .from("api_keys")
+      .select(columns)
+      .eq(filter, identifier);
+    if (filter === "key_id") {
+      query = query.order("created_at", { ascending: false }).limit(1);
+    }
+    const result = await query.maybeSingle();
+    if (!result.error) {
+      return {
+        data: result.data
+          ? asRecoveryRow(result.data as unknown as Record<string, unknown>)
+          : null,
+        error: null,
+      };
+    }
+    lastError = result.error;
+    if (
+      !missingColumn(result.error, "tenant_id") &&
+      !missingColumn(result.error, "can_reveal")
+    ) {
+      return { data: null, error: result.error };
+    }
+  }
+  return { data: null, error: lastError };
+}
+
+/** One row by UUID, or the newest row for a key_id. Does not filter by owner. */
+export async function findApiKeyForRecovery(
+  identifier: string
+): Promise<{ data: ApiKeyRecoveryRow | null; error: PostgrestError | null }> {
+  const trimmed = identifier.trim();
+  if (!trimmed) return { data: null, error: null };
+  if (UUID_RE.test(trimmed)) {
+    const byId = await selectRecovery("id", trimmed);
+    if (byId.error || byId.data) return byId;
+  }
+  return selectRecovery("key_id", trimmed);
+}
+
+function sameIdentity(
+  before: ApiKeyRecoveryRow,
+  after: ApiKeyRecoveryRow
+): boolean {
+  return (
+    before.id === after.id &&
+    before.user_id === after.user_id &&
+    (before.tenant_id ?? null) === (after.tenant_id ?? null) &&
+    before.key_id === after.key_id &&
+    before.prefix === after.prefix &&
+    (before.revoked_at ?? null) === (after.revoked_at ?? null)
+  );
+}
+
+/**
+ * Replace hash and/or ciphertext for one owned row.
+ * Optimistic lock is the previous hash. Identity columns are read back and
+ * restored if a write changes them.
+ */
+export async function commitApiKeyVerifierPatch(args: {
+  id: string;
+  userId: string;
+  expectedHash: string;
+  patch: VerifierPatch;
+}): Promise<
+  | { ok: true; wrote: boolean }
+  | { ok: false; code: "not_found" | "conflict" | "identity_changed" | "write_failed" }
+> {
+  const keys = Object.keys(args.patch);
+  if (keys.length === 0) return { ok: true, wrote: false };
+
+  const before = await selectRecovery("id", args.id);
+  if (before.error) return { ok: false, code: "write_failed" };
+  if (!before.data || before.data.user_id !== args.userId) {
+    return { ok: false, code: "not_found" };
+  }
+  if (before.data.hash !== args.expectedHash) {
+    return { ok: false, code: "conflict" };
+  }
+
+  const sb = requireAdminClient();
+  const write = async (payload: VerifierPatch) =>
+    sb
+      .from("api_keys")
+      .update(payload)
+      .eq("id", args.id)
+      .eq("user_id", args.userId)
+      .eq("hash", args.expectedHash)
+      .select("id")
+      .maybeSingle();
+
+  let written = await write(args.patch);
+  if (written.error && missingColumn(written.error, "can_reveal") && "can_reveal" in args.patch) {
+    const { can_reveal: _ignored, ...rest } = args.patch;
+    written = await write(rest);
+  }
+  if (written.error || !written.data) {
+    return { ok: false, code: written.error ? "write_failed" : "conflict" };
+  }
+
+  const after = await selectRecovery("id", args.id);
+  if (after.error || !after.data) return { ok: false, code: "write_failed" };
+  if (sameIdentity(before.data, after.data)) return { ok: true, wrote: true };
+
+  await sb
+    .from("api_keys")
+    .update({
+      hash: before.data.hash,
+      encrypted_secret: before.data.encrypted_secret,
+      ...(before.data.can_reveal === null
+        ? {}
+        : { can_reveal: before.data.can_reveal }),
+    })
+    .eq("id", args.id)
+    .eq("user_id", args.userId)
+    .eq("hash", after.data.hash);
+  return { ok: false, code: "identity_changed" };
 }

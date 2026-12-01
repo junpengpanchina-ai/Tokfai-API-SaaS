@@ -57,6 +57,111 @@ export function isValidApiKeyFormat(raw: string): boolean {
   return RANDOM_HEX_PATTERN.test(randomHex);
 }
 
+export interface PresentedApiKey {
+  format: "modern" | "legacy";
+  keyId: string;
+  /**
+   * Material covered by HMAC-SHA256(TOKEN_PEPPER, …).
+   * Modern keys hash the full token. Legacy keys hash only the secret half,
+   * matching verifyLegacyApiKey.
+   */
+  hashMaterial: string;
+  fullKey: string;
+}
+
+export function identifyPresentedApiKey(raw: string): PresentedApiKey | null {
+  if (isValidApiKeyFormat(raw)) {
+    return {
+      format: "modern",
+      keyId: raw.slice(PREFIX.length, PREFIX.length + KEY_ID_HEX_CHARS),
+      hashMaterial: raw,
+      fullKey: raw,
+    };
+  }
+  const legacy = parseLegacyApiKey(raw);
+  if (!legacy) return null;
+  if (/\s/.test(legacy.keyId) || /\s/.test(legacy.secret)) return null;
+  return {
+    format: "legacy",
+    keyId: legacy.keyId,
+    hashMaterial: legacy.secret,
+    fullKey: raw,
+  };
+}
+
+export type PresentedKeyRejection =
+  | "empty"
+  | "surrounding_whitespace"
+  | "internal_whitespace"
+  | "quoted"
+  | "uppercase_hex"
+  | "ellipsis"
+  | "not_a_key";
+
+/**
+ * Format classification uses the raw string. It does not trim, unquote,
+ * or change letter case. A later hash mismatch is a separate result.
+ */
+export function classifyPresentedKey(
+  raw: string
+):
+  | { ok: true; presented: PresentedApiKey }
+  | { ok: false; reason: PresentedKeyRejection } {
+  if (raw.length === 0) return { ok: false, reason: "empty" };
+  if (raw !== raw.trim()) return { ok: false, reason: "surrounding_whitespace" };
+  if (raw.includes("...") || raw.includes("…")) {
+    return { ok: false, reason: "ellipsis" };
+  }
+  if (
+    (raw.startsWith('"') && raw.endsWith('"')) ||
+    (raw.startsWith("'") && raw.endsWith("'")) ||
+    (raw.startsWith("`") && raw.endsWith("`"))
+  ) {
+    return { ok: false, reason: "quoted" };
+  }
+  if (/\s/.test(raw)) return { ok: false, reason: "internal_whitespace" };
+  if (
+    raw.startsWith(PREFIX) &&
+    /^[0-9A-F]+$/.test(raw.slice(PREFIX.length)) &&
+    /[A-F]/.test(raw.slice(PREFIX.length))
+  ) {
+    return { ok: false, reason: "uppercase_hex" };
+  }
+  const presented = identifyPresentedApiKey(raw);
+  if (!presented) return { ok: false, reason: "not_a_key" };
+  return { ok: true, presented };
+}
+
+/**
+ * Consistency check only. A stored prefix match does not prove the caller
+ * holds the original credential; the remaining secret bytes still have to
+ * match a hash or a decrypted ciphertext.
+ *
+ * Accepts the current 22-character display and the historical 18-character
+ * display (`secret.slice(0, 18) + "..."`).
+ */
+export function storedPrefixMatchesFullKey(
+  fullKey: string,
+  storedPrefix: string
+): boolean {
+  const presented = identifyPresentedApiKey(fullKey);
+  if (!presented) return false;
+  const stored = storedPrefix;
+  if (!stored || stored === presented.keyId) return false;
+
+  if (presented.format === "legacy") {
+    const canonical = `${LEGACY_PREFIX}${presented.keyId}`;
+    if (stored === canonical) return true;
+  }
+
+  if (!stored.endsWith("...")) return false;
+  const visible = stored.slice(0, -3);
+  if (visible.length < 18 || visible.length >= fullKey.length) return false;
+  const scheme = presented.format === "legacy" ? LEGACY_PREFIX : PREFIX;
+  if (!visible.startsWith(scheme)) return false;
+  return fullKey.startsWith(visible);
+}
+
 export function maskTokenPrefix(rawToken: string): string {
   if (!rawToken) return "(empty)";
   if (rawToken.length <= 14) return `${rawToken.slice(0, 6)}…`;
@@ -195,6 +300,32 @@ function touchLastUsedAt(rowId: string): void {
     });
 }
 
+/**
+ * Final auth decision after a row has been loaded. Hash mismatch and a missing
+ * row are the same client result. Revocation is reported only when the hash
+ * matches, so a pepper mismatch cannot be used to probe revoked rows.
+ */
+export function authDecisionForPresentedHash(
+  presentedHash: string,
+  row: { hash: string; revoked_at: string | null } | null
+): "accept" | "invalid_token" | "key_revoked" {
+  if (!row || !safeEqualHex(presentedHash, row.hash)) return "invalid_token";
+  if (row.revoked_at) return "key_revoked";
+  return "accept";
+}
+
+function rejectPresentedKey(
+  decision: "invalid_token" | "key_revoked",
+  rawToken: string,
+  lookup: "hash" | "key_id" | "legacy"
+): never {
+  if (decision === "key_revoked") {
+    throw ApiError.unauthorized("API key has been revoked.", "key_revoked");
+  }
+  logInvalidToken(rawToken, lookup);
+  throw ApiError.unauthorized("API key not recognised.", "invalid_token");
+}
+
 function toVerifiedApiKey(data: ApiKeyAuthRow): VerifiedApiKey {
   return {
     apiKeyId: data.id,
@@ -229,22 +360,13 @@ async function verifyModernApiKey(rawToken: string): Promise<VerifiedApiKey> {
     }
   }
 
-  if (!data) {
-    logInvalidToken(rawToken, "hash");
-    throw ApiError.unauthorized("API key not recognised.", "invalid_token");
+  const decision = authDecisionForPresentedHash(candidate, data);
+  if (decision !== "accept") {
+    rejectPresentedKey(decision, rawToken, "hash");
   }
 
-  if (!safeEqualHex(candidate, data.hash)) {
-    logInvalidToken(rawToken, "hash");
-    throw ApiError.unauthorized("API key not recognised.", "invalid_token");
-  }
-
-  if (data.revoked_at) {
-    throw ApiError.unauthorized("API key has been revoked.", "key_revoked");
-  }
-
-  touchLastUsedAt(data.id);
-  return toVerifiedApiKey(data);
+  touchLastUsedAt(data!.id);
+  return toVerifiedApiKey(data!);
 }
 
 async function verifyLegacyApiKey(rawToken: string): Promise<VerifiedApiKey> {
@@ -259,17 +381,13 @@ async function verifyLegacyApiKey(rawToken: string): Promise<VerifiedApiKey> {
   const data = await fetchActiveKeyByKeyId(parsed.keyId);
   const candidate = hashSecret(parsed.secret);
 
-  if (!data || !safeEqualHex(candidate, data.hash)) {
-    logInvalidToken(rawToken, "legacy");
-    throw ApiError.unauthorized("API key not recognised.", "invalid_token");
+  const decision = authDecisionForPresentedHash(candidate, data);
+  if (decision !== "accept") {
+    rejectPresentedKey(decision, rawToken, "legacy");
   }
 
-  if (data.revoked_at) {
-    throw ApiError.unauthorized("API key has been revoked.", "key_revoked");
-  }
-
-  touchLastUsedAt(data.id);
-  return toVerifiedApiKey(data);
+  touchLastUsedAt(data!.id);
+  return toVerifiedApiKey(data!);
 }
 
 /**

@@ -1,3 +1,20 @@
+import { translateApiKeyRecoveryError } from "@/app/dashboard/api-keys/api-keys-display-helpers";
+
+const KEY_RECOVERY_CODES = new Set([
+  "legacy_key_decrypt_failed",
+  "key_decrypt_failed",
+  "secret_unavailable",
+  "key_revoked",
+  "api_key_forbidden",
+  "legacy_key_unverified",
+  "key_material_conflict",
+  "key_identity_mismatch",
+  "key_prefix_mismatch",
+  "full_key_required",
+  "key_format_rejected",
+  "key_encryption_config_error",
+]);
+
 export type PlaygroundErrorKind =
   | "auth"
   | "credits"
@@ -30,6 +47,10 @@ export function classifyPlaygroundError(
   code?: string | null
 ): PlaygroundErrorKind {
   const normalized = (code ?? "").toLowerCase();
+
+  if (KEY_RECOVERY_CODES.has(normalized)) {
+    return "validation";
+  }
 
   if (status === 402 || normalized === "insufficient_credits") {
     return "credits";
@@ -81,6 +102,9 @@ export function resolvePlaygroundRiskMessage(
   t: (key: string) => string,
   rawMessage?: string
 ): string {
+  const recovery = translateApiKeyRecoveryError(code, t);
+  if (recovery) return recovery;
+
   const prefix = `dashboard.${scope}.errors`;
   const normalized = (code ?? "").toLowerCase();
   const kind = classifyPlaygroundError(status, code);

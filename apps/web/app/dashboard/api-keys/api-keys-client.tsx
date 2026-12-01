@@ -66,6 +66,7 @@ import {
   formatApiKeyDateTime,
   getApiKeyStatusTone,
   toApiKeyActionError,
+  translateApiKeyRecoveryError,
   type ApiKeyActionErrorState,
 } from "./api-keys-display-helpers";
 
@@ -997,7 +998,7 @@ function ActionErrorAlert({
               <p className="text-sm font-medium text-destructive">{title}</p>
             ) : null}
             <p className="text-sm text-destructive" role="alert">
-              {error.message}
+              {translateApiKeyRecoveryError(error.code, t) ?? error.message}
             </p>
             <dl className="space-y-0.5 text-xs text-destructive/90">
               {error.status > 0 ? (

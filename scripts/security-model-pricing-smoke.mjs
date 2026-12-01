@@ -76,12 +76,23 @@ let ok = true;
 }
 
 {
+  // chat.ts has delegated to runChatCompletionsHttp since 625a91e (2026-08-09).
+  // The shared pricing path is that runner's executeChatCompletion call.
   const chat = read("apps/dmit-api/src/routes/chat.ts");
   const responses = read("apps/dmit-api/src/routes/responses.ts");
+  const runner = read("apps/dmit-api/src/lib/runChatCompletionsHttp.ts");
   const exec = read("apps/dmit-api/src/lib/executeChatCompletion.ts");
+  const chatSharesExecution =
+    chat.includes("executeChatCompletion") ||
+    (chat.includes("runChatCompletionsHttp") &&
+      runner.includes("executeChatCompletion"));
+  const responsesShareExecution = responses.includes("executeChatCompletion");
 
-  if (!chat.includes("executeChatCompletion") || !responses.includes("executeChatCompletion")) {
-    ok = fail("shared execution", "chat/responses must share executeChatCompletion") && ok;
+  if (!chatSharesExecution || !responsesShareExecution) {
+    ok = fail(
+      "shared execution",
+      "chat/responses must share executeChatCompletion"
+    ) && ok;
   } else if (!exec.includes("priceCreditsFor") && !exec.includes("recordSuccessfulUsageAndDebit")) {
     ok = fail("shared pricing path", "executeChatCompletion missing pricing/billing") && ok;
   } else {

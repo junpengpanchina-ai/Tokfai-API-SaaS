@@ -10,6 +10,7 @@ export function registerDebugRoutes(app: Hono): void {
         apiKeysList: "GET /v1/me/api-keys",
         apiKeysCreate: "POST /v1/me/api-keys",
         apiKeysReveal: "POST /v1/me/api-keys/reveal",
+        apiKeysRebind: "POST /v1/me/api-keys/rebind",
         apiKeysRevoke: "POST /v1/me/api-keys/revoke",
         credits: "GET /v1/me/credits",
         creditsLedger: "GET /v1/me/credits/ledger",

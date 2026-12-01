@@ -3,13 +3,24 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { env } from "../env.js";
 
 /**
+ * HMAC-SHA256(pepper, secret) -> lowercase hex.
+ * The raw secret is never persisted. Pepper shorter than 32 chars is rejected
+ * so a recovery job cannot silently hash with an empty pepper.
+ */
+export function hashSecretWithPepper(secret: string, pepper: string): string {
+  if (pepper.length < 32) {
+    throw new Error("TOKEN_PEPPER must be at least 32 chars");
+  }
+  return createHmac("sha256", pepper).update(secret).digest("hex");
+}
+
+/**
  * HMAC-SHA256(TOKEN_PEPPER, secret) -> lowercase hex.
  *
  * Used to hash API key secret material before storing it in `api_keys.hash`.
- * The raw secret is never persisted.
  */
 export function hashSecret(secret: string): string {
-  return createHmac("sha256", env.TOKEN_PEPPER).update(secret).digest("hex");
+  return hashSecretWithPepper(secret, env.TOKEN_PEPPER);
 }
 
 /**

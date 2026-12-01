@@ -76,12 +76,73 @@ export function getApiKeyStatusTone(status: string): ApiKeyStatusTone {
   return "outline";
 }
 
+export function translateApiKeyRecoveryError(
+  code: string | undefined,
+  t: (key: string) => string
+): string | null {
+  switch ((code ?? "").toLowerCase()) {
+    case "legacy_key_decrypt_failed":
+    case "key_decrypt_failed":
+      return t("dashboard.apiKeys.errLegacyDecryptFailed");
+    case "secret_unavailable":
+      return t("dashboard.apiKeys.errSecretUnavailable");
+    case "key_revoked":
+      return t("dashboard.apiKeys.errKeyRevoked");
+    case "api_key_forbidden":
+      return t("dashboard.apiKeys.errForbidden");
+    case "legacy_key_unverified":
+      return t("dashboard.apiKeys.errUnverified");
+    case "key_material_conflict":
+      return t("dashboard.apiKeys.errConflict");
+    case "key_identity_mismatch":
+      return t("dashboard.apiKeys.errIdentityMismatch");
+    case "key_prefix_mismatch":
+      return t("dashboard.apiKeys.errPrefixMismatch");
+    case "full_key_required":
+      return t("dashboard.apiKeys.errFullKeyRequired");
+    case "key_format_rejected":
+      return t("dashboard.apiKeys.errFormatRejected");
+    case "key_encryption_config_error":
+      return t("dashboard.apiKeys.errEncryptionUnavailable");
+    default:
+      return null;
+  }
+}
+
 export function getApiKeyErrorMessage(
   status: number,
   code?: string | null,
   fallback?: string
 ): string {
   const normalized = code?.toLowerCase() ?? "";
+  const recovery = translateApiKeyRecoveryError(normalized, (key) => {
+    const english: Record<string, string> = {
+      "dashboard.apiKeys.errLegacyDecryptFailed":
+        "This API key was encrypted with a previous secret and cannot be copied. Your account, credits, and usage were not changed.",
+      "dashboard.apiKeys.errSecretUnavailable":
+        "This API key has no stored copy and cannot be revealed. Create a new key. Your account, credits, and usage were not changed.",
+      "dashboard.apiKeys.errKeyRevoked":
+        "This API key has been revoked and cannot be copied.",
+      "dashboard.apiKeys.errForbidden":
+        "You do not have permission to access this API key.",
+      "dashboard.apiKeys.errUnverified":
+        "The full API key could not be verified. A prefix match is not accepted, and this record was not changed.",
+      "dashboard.apiKeys.errConflict":
+        "Stored key material does not match this API key. Nothing was changed.",
+      "dashboard.apiKeys.errIdentityMismatch":
+        "This full API key does not belong to the selected record. Nothing was changed.",
+      "dashboard.apiKeys.errPrefixMismatch":
+        "This full API key does not match the stored prefix. Nothing was changed.",
+      "dashboard.apiKeys.errFullKeyRequired":
+        "Submit the complete API key. A prefix or key id alone is not accepted.",
+      "dashboard.apiKeys.errFormatRejected":
+        "The submitted API key format was rejected. Spaces, quotes, letter case, and display prefixes are left unchanged, and this record was not changed.",
+      "dashboard.apiKeys.errEncryptionUnavailable":
+        "API key copy is temporarily unavailable. Nothing was changed.",
+    };
+    return english[key] ?? key;
+  });
+  if (recovery) return recovery;
 
   if (status === 401 || status === 403) {
     return "Please sign in again";
