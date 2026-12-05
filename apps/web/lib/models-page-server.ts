@@ -1,5 +1,9 @@
 import type { CatalogModelPricingItem } from "@/lib/dmit/client";
-import { DASHBOARD_CATALOG_MODELS, IMAGE_PLAYGROUND_DEFAULT_MODEL } from "@/lib/model-catalog";
+import {
+  DASHBOARD_CATALOG_MODELS,
+  IMAGE_PLAYGROUND_DEFAULT_MODEL,
+  type ModelCatalogEntry,
+} from "@/lib/model-catalog";
 import {
   buildPackageUsageEstimates,
   getDefaultAvailableImageModel,
@@ -19,22 +23,59 @@ import type { ModelsClientData } from "@/lib/dashboard-safe/dtos/models";
 
 export type { ModelsClientData } from "@/lib/dashboard-safe/dtos/models";
 
+function liveEntriesFromPricing(
+  catalogPricing: CatalogModelPricingItem[]
+): ModelCatalogEntry[] {
+  return catalogPricing.map((item) => {
+    const image = item.billing_type === "image" || item.model_type === "image";
+    return {
+      id: item.model_id,
+      displayName: item.display_name || item.model_id,
+      type: image ? "image" : "chat",
+      status: "available",
+      billingUnit: image ? "image" : "token",
+      description: item.display_name || item.model_id,
+      pricing: image
+        ? {
+            mode: "per_request",
+            creditsPerRequest: item.image_credits_per_generation ?? 0,
+            referenceYuanPerRequest: { min: 0, max: 0 },
+          }
+        : {
+            mode: "token",
+            inputPerMillionYuan: { min: 0, max: 0 },
+            outputPerMillionYuan: { min: 0, max: 0 },
+          },
+    };
+  });
+}
+
 export function buildModelsClientData(
   catalogPricing: CatalogModelPricingItem[],
-  locale: DashboardLocale = "en"
+  locale: DashboardLocale = "en",
+  options?: { live?: boolean }
 ): ModelsClientData {
   try {
     const t = (key: string) => dashboardLabel(key, locale);
     const defaultImageEntry = getDefaultAvailableImageModel();
-    const registryStats = summarizePublicRegistryStats();
+    const live = options?.live === true;
+    const entries = live ? liveEntriesFromPricing(catalogPricing) : DASHBOARD_CATALOG_MODELS;
+    const registryStats = live
+      ? {
+          totalAvailable: entries.length,
+          chatCount: entries.filter((model) => model.type === "chat").length,
+          imageCount: entries.filter((model) => model.type === "image").length,
+        }
+      : summarizePublicRegistryStats();
 
     return {
+      catalogSource: live ? "api" : "static",
       stats: {
         ...registryStats,
         defaultModelId: TOKFAI_RECOMMENDED_MODEL,
       },
       rows: buildModelsTableRows(
-        DASHBOARD_CATALOG_MODELS,
+        entries,
         catalogPricing,
         t,
         locale

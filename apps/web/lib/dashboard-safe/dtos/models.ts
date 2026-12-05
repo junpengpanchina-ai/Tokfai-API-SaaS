@@ -35,4 +35,5 @@ export interface ModelsClientData {
   packageRows: ModelsPackageRow[];
   defaultImage: string;
   hasCatalogPricing: boolean;
+  catalogSource?: "api" | "static";
 }

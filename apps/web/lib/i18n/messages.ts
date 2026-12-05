@@ -5481,7 +5481,7 @@ export const messages = {
           formVisible: "Model visible",
           formPricingEnabled: "Pricing enabled",
           formPricingVisible: "Pricing visible on dashboard",
-          syncCatalog: "Sync missing models",
+          syncCatalog: "Sync built-in catalog",
           syncing: "Syncing…",
           syncSuccess:
             "Catalog sync complete. Inserted {models} models, {pricing} pricing rows. Skipped {skipped} existing.",
@@ -10936,7 +10936,7 @@ export const messages = {
           formVisible: "模型前台可见",
           formPricingEnabled: "定价启用",
           formPricingVisible: "定价在 Dashboard 展示",
-          syncCatalog: "同步缺失模型",
+          syncCatalog: "同步内置目录",
           syncing: "同步中…",
           syncSuccess:
             "目录同步完成：新增 {models} 个模型、{pricing} 条定价；跳过 {skipped} 个已存在项。",

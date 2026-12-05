@@ -17,17 +17,20 @@ import { Input } from "@/components/ui/input";
 import {
   AdminApiError,
   archiveAdminModel,
+  bulkAdminModelAction,
   createAdminModel,
   fetchAdminModels,
+  fetchUpstreamModelPreview,
   restoreAdminModel,
   syncAdminCatalog,
   updateAdminModel,
+  type AdminBulkResult,
   type AdminModelListItem,
+  type UpstreamPreviewItem,
 } from "@/lib/admin/client";
 import {
   adminModelToFormValues,
   emptyAdminModelFormValues,
-  filterAdminModels,
   formValuesToCreateBody,
   formValuesToUpdateBody,
   summarizeAdminModels,
@@ -39,6 +42,10 @@ import { formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n/i18n-provider";
 
 type PanelMode = "list" | "create" | "edit";
+
+function formatBulkMessage(result: AdminBulkResult): string {
+  return `成功 ${result.success}，跳过 ${result.skipped}，失败 ${result.failed}`;
+}
 
 function formatModelError(error: unknown, t: (key: string) => string) {
   if (error instanceof AdminApiError && error.isSessionExpired) {
@@ -81,30 +88,121 @@ export function AdminModelsManagePanel() {
   const [actionModelId, setActionModelId] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [pageCount, setPageCount] = useState(1);
+  const [totalModels, setTotalModels] = useState(0);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [bulkMessage, setBulkMessage] = useState<string | null>(null);
+  const [bulkRunning, setBulkRunning] = useState(false);
+  const [previewItems, setPreviewItems] = useState<UpstreamPreviewItem[]>([]);
+  const [previewPick, setPreviewPick] = useState<string[]>([]);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   const loadModels = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const rows = await fetchAdminModels();
-      setModels(rows);
+      const pageResult = await fetchAdminModels({
+        page,
+        limit: 50,
+        search,
+        model_type: typeFilter,
+        status: statusFilter,
+      });
+      setModels(pageResult.data);
+      setPageCount(pageResult.pagination.page_count);
+      setTotalModels(pageResult.pagination.total);
+      setSelected([]);
     } catch (error) {
       setLoadError(formatModelError(error, t).message);
     } finally {
       setLoading(false);
     }
-  }, [t]);
+  }, [page, search, statusFilter, t, typeFilter]);
 
   useEffect(() => {
     void loadModels();
   }, [loadModels]);
 
-  const filteredModels = useMemo(
-    () => filterAdminModels(models, search, typeFilter, statusFilter),
-    [models, search, typeFilter, statusFilter]
-  );
+  const summaryStats = useMemo(() => {
+    const pageStats = summarizeAdminModels(models);
+    return { ...pageStats, total: totalModels };
+  }, [models, totalModels]);
 
-  const summaryStats = useMemo(() => summarizeAdminModels(models), [models]);
+  function toggleSelected(id: string) {
+    setSelected((current) =>
+      current.includes(id) ? current.filter((item) => item !== id) : [...current, id]
+    );
+  }
+
+  async function runBulk(
+    action: "publish" | "unlist" | "disable" | "archive" | "restore"
+  ) {
+    if (selected.length === 0 || bulkRunning) return;
+    const confirmed = window.confirm(
+      `确认对 ${selected.length} 个模型执行 ${action}？失败项会保持原状态，不会整批回滚。`
+    );
+    if (!confirmed) return;
+    setBulkRunning(true);
+    setBulkMessage("处理中…");
+    try {
+      const result = await bulkAdminModelAction({
+        action,
+        ids: selected,
+        idempotency_key:
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID()
+            : `bulk-${Date.now()}`,
+      });
+      setBulkMessage(formatBulkMessage(result));
+      await loadModels();
+    } catch (error) {
+      setBulkMessage(formatModelError(error, t).message);
+    } finally {
+      setBulkRunning(false);
+    }
+  }
+
+  async function loadPreview() {
+    setPreviewError(null);
+    setBulkMessage(null);
+    try {
+      const preview = await fetchUpstreamModelPreview();
+      setPreviewItems(preview.items);
+      setPreviewPick([]);
+    } catch (error) {
+      setPreviewItems([]);
+      setPreviewError(formatModelError(error, t).message);
+    }
+  }
+
+  async function importPicked() {
+    if (previewPick.length === 0 || bulkRunning) return;
+    const confirmed = window.confirm(
+      `导入 ${previewPick.length} 个上游模型？它们会保持关闭，不会公开，也不会立即计费。`
+    );
+    if (!confirmed) return;
+    setBulkRunning(true);
+    setBulkMessage("导入中…");
+    try {
+      const result = await bulkAdminModelAction({
+        action: "import",
+        ids: previewPick,
+        models: previewPick.map((id) => ({ id, provider: "grsai" })),
+        idempotency_key:
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID()
+            : `import-${Date.now()}`,
+      });
+      setBulkMessage(formatBulkMessage(result));
+      setPreviewPick([]);
+      await loadModels();
+    } catch (error) {
+      setBulkMessage(formatModelError(error, t).message);
+    } finally {
+      setBulkRunning(false);
+    }
+  }
 
   function openCreateForm() {
     setPanelMode("create");
@@ -315,7 +413,10 @@ export function AdminModelsManagePanel() {
             <FilterField label={t("admin.models.searchLabel")}>
               <Input
                 value={search}
-                onChange={(event) => setSearch(event.target.value)}
+                onChange={(event) => {
+                  setSearch(event.target.value);
+                  setPage(1);
+                }}
                 placeholder={t("admin.models.searchPlaceholder")}
                 className="font-mono text-xs"
               />
@@ -323,7 +424,10 @@ export function AdminModelsManagePanel() {
             <FilterField label={t("admin.models.filterType")}>
               <NativeSelect
                 value={typeFilter}
-                onChange={(value) => setTypeFilter(value as AdminModelTypeFilter)}
+                onChange={(value) => {
+                  setTypeFilter(value as AdminModelTypeFilter);
+                  setPage(1);
+                }}
                 options={[
                   { value: "all", label: t("admin.models.filterAllTypes") },
                   { value: "chat", label: t("admin.models.typeChat") },
@@ -336,12 +440,14 @@ export function AdminModelsManagePanel() {
             <FilterField label={t("admin.models.filterStatus")}>
               <NativeSelect
                 value={statusFilter}
-                onChange={(value) =>
-                  setStatusFilter(value as AdminModelStatusFilter)
-                }
+                onChange={(value) => {
+                  setStatusFilter(value as AdminModelStatusFilter);
+                  setPage(1);
+                }}
                 options={[
                   { value: "all", label: t("admin.models.filterAllStatuses") },
                   { value: "available", label: t("admin.models.statusAvailable") },
+                  { value: "hidden", label: "内部可用" },
                   {
                     value: "coming_soon",
                     label: t("admin.models.statusComingSoon"),
@@ -362,7 +468,7 @@ export function AdminModelsManagePanel() {
             <CardDescription>
               {t("admin.models.manage.tableDesc").replace(
                 "{count}",
-                String(filteredModels.length)
+                String(totalModels)
               )}
             </CardDescription>
           </div>
@@ -376,16 +482,69 @@ export function AdminModelsManagePanel() {
             {loading ? t("admin.common.refreshing") : t("admin.common.refresh")}
           </Button>
         </CardHeader>
+        <CardContent className="flex flex-col gap-3 border-b pb-4">
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" size="sm" variant="outline" disabled={bulkRunning} onClick={() => void loadPreview()}>
+              预览上游模型
+            </Button>
+            {(["publish", "unlist", "disable", "archive", "restore"] as const).map((action) => (
+              <Button
+                key={action}
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={bulkRunning || selected.length === 0}
+                onClick={() => void runBulk(action)}
+              >
+                {action} ({selected.length})
+              </Button>
+            ))}
+          </div>
+          {bulkMessage ? <p className="text-sm text-muted-foreground">{bulkMessage}</p> : null}
+          {previewError ? <p className="text-sm text-destructive">{previewError}</p> : null}
+          {previewItems.some((item) => item.diff === "upstream_only") ? (
+            <div className="flex flex-col gap-2">
+              <p className="text-sm text-muted-foreground">
+                只导入勾选的新模型。导入后保持关闭，不能一键全部公开。
+              </p>
+              <div className="max-h-40 overflow-auto rounded border p-2">
+                {previewItems
+                  .filter((item) => item.diff === "upstream_only")
+                  .slice(0, 100)
+                  .map((item) => (
+                    <label key={item.id} className="flex items-center gap-2 py-1 font-mono text-xs">
+                      <input
+                        type="checkbox"
+                        checked={previewPick.includes(item.id)}
+                        onChange={() =>
+                          setPreviewPick((current) =>
+                            current.includes(item.id)
+                              ? current.filter((id) => id !== item.id)
+                              : [...current, item.id]
+                          )
+                        }
+                      />
+                      {item.id}
+                    </label>
+                  ))}
+              </div>
+              <Button type="button" size="sm" disabled={bulkRunning || previewPick.length === 0} onClick={() => void importPicked()}>
+                导入所选（保持关闭）
+              </Button>
+            </div>
+          ) : null}
+        </CardContent>
         <CardContent>
           {loading ? (
             <p className="text-sm text-muted-foreground">
               {t("admin.models.manage.loading")}
             </p>
-          ) : filteredModels.length > 0 ? (
+          ) : models.length > 0 ? (
             <div className="overflow-x-auto">
               <table className="w-full min-w-[64rem] text-sm">
                 <thead>
                   <tr className="border-b text-left text-xs uppercase tracking-wider text-muted-foreground">
+                    <th className="py-2 pr-4 font-medium">选择</th>
                     <th className="py-2 pr-4 font-medium">{t("admin.models.tableModelName")}</th>
                     <th className="py-2 pr-4 font-medium">{t("admin.models.tableModelId")}</th>
                     <th className="py-2 pr-4 font-medium">{t("admin.models.tableType")}</th>
@@ -395,8 +554,16 @@ export function AdminModelsManagePanel() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredModels.map((model) => (
+                  {models.map((model) => (
                     <tr key={model.id} className="border-b align-top last:border-0">
+                      <td className="py-3 pr-4">
+                        <input
+                          type="checkbox"
+                          checked={selected.includes(model.id)}
+                          onChange={() => toggleSelected(model.id)}
+                          aria-label={model.id}
+                        />
+                      </td>
                       <td className="py-3 pr-4 font-medium">
                         {model.display_name ?? "—"}
                       </td>
@@ -470,6 +637,19 @@ export function AdminModelsManagePanel() {
               {t("admin.models.emptyFilters")}
             </div>
           )}
+          <div className="mt-4 flex items-center justify-between gap-3 text-sm">
+            <span className="text-muted-foreground">
+              第 {page} / {pageCount} 页，每页 50 条
+            </span>
+            <div className="flex gap-2">
+              <Button type="button" size="sm" variant="outline" disabled={page <= 1 || loading} onClick={() => setPage((current) => Math.max(1, current - 1))}>
+                上一页
+              </Button>
+              <Button type="button" size="sm" variant="outline" disabled={page >= pageCount || loading} onClick={() => setPage((current) => current + 1)}>
+                下一页
+              </Button>
+            </div>
+          </div>
         </CardContent>
       </Card>
     </div>
@@ -485,6 +665,9 @@ function StatusBadge({
 }) {
   if (status === "available") {
     return <Badge variant="success">{t("admin.models.statusAvailable")}</Badge>;
+  }
+  if (status === "hidden") {
+    return <Badge variant="secondary">内部可用</Badge>;
   }
   if (status === "coming_soon") {
     return <Badge variant="warning">{t("admin.models.statusComingSoon")}</Badge>;
