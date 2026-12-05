@@ -342,6 +342,17 @@ export async function priceCreditsForImage(
   return applyTenantPriceMultiplier(base, tenantId, model);
 }
 
+/**
+ * TOK-VIDEO-01A — video per-second pricing lives in videos/videoPricing.ts
+ * (configurable; not scattered). Re-exported here for catalog callers.
+ */
+export {
+  MINIMAX_H3_CREDITS_PER_SECOND,
+  priceCreditsForVideo,
+  VIDEO_MODEL_MINIMAX_H3,
+  type VideoResolution,
+} from "../videos/videoPricing.js";
+
 export async function isModelAllowedForChat(model: string): Promise<boolean> {
   const resolved = resolveChatModel(model);
   if (isHiddenInternalModel(resolved.canonicalId)) return false;

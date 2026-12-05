@@ -265,6 +265,19 @@ export const CATALOG_SEED_ENTRIES: CatalogSeedEntry[] = [
     output_credits_per_million_tokens: 0,
     image_credits_per_generation: 0,
   },
+  {
+    id: "minimax-h3",
+    display_name: "MiniMax H3",
+    model_type: "video",
+    status: "available",
+    sort_order: 410,
+    // DB billing_type historically chat|image; per-second video rates live in
+    // apps/dmit-api/src/videos/videoPricing.ts (TOK-VIDEO-01A).
+    billing_type: "image",
+    input_credits_per_million_tokens: 0,
+    output_credits_per_million_tokens: 0,
+    image_credits_per_generation: 0,
+  },
 ];
 
 export type SyncCatalogResult = {

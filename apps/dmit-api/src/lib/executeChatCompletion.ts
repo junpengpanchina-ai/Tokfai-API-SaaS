@@ -1,6 +1,10 @@
 import { z } from "zod";
 
-import { isImageModel } from "../capabilities/modelCapabilityPolicy.js";
+import {
+  isImageModel,
+  isVideoModel,
+  VIDEO_MODEL_NOT_FOR_CHAT_CODE,
+} from "../capabilities/modelCapabilityPolicy.js";
 import { IMAGE_MODEL_NOT_FOR_CHAT_CODE } from "./imageProviderIsolation.js";
 import { isSlowExperimentalChatModel } from "../catalog/modelRegistry.js";
 import {
@@ -547,6 +551,60 @@ export async function executeChatCompletion(
     const routing = makeFailRouting({
       errorCode,
       fallbackReason: "image_capability_isolation",
+    });
+
+    await writeUsageLog(
+      failedUsageLog({
+        user_id: caller.userId,
+        api_key_id: caller.apiKeyId,
+        tenant_id: caller.tenantId,
+        model: requestedRaw,
+        status: "failed",
+        request_id: requestId,
+        error_code: errorCode,
+        error_message: errorMessage,
+        latency_ms: Date.now() - startedAt,
+        billing_status: "not_billable",
+        billable: false,
+        credits_charged: 0,
+      }),
+      route,
+      routingEvidenceSnapshot(routing)
+    );
+
+    return {
+      ok: false,
+      errorCode,
+      errorMessage,
+      requestId,
+      httpStatus: 400,
+      suggestedModels,
+      routing,
+    };
+  }
+
+  // TOK-VIDEO-01A — video models must use POST /v1/videos (not chat/responses).
+  if (isVideoModel(requestedRaw) || isVideoModel(requestedModel)) {
+    const suggestedModels = await listAvailableChatModelIds();
+    const errorCode = VIDEO_MODEL_NOT_FOR_CHAT_CODE;
+    const errorMessage =
+      "Video models cannot be used on chat/responses. Use POST /v1/videos.";
+
+    log.warn("video_model_not_for_chat", {
+      code: VIDEO_MODEL_NOT_FOR_CHAT_CODE,
+      route,
+      requestId,
+      requestedModel: requestedRaw,
+      normalizedModel: resolvedRequest.normalized,
+      resolvedModel: requestedModel,
+      reason: "video_capability_isolation",
+      billing_status: "not_billable",
+      supportedModels: suggestedModels,
+    });
+
+    const routing = makeFailRouting({
+      errorCode,
+      fallbackReason: "video_capability_isolation",
     });
 
     await writeUsageLog(
