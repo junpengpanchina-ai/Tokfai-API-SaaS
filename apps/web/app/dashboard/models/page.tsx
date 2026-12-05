@@ -27,14 +27,18 @@ export default async function ModelsPage() {
     }
 
     let catalogPricing = [] as Awaited<ReturnType<typeof listCatalogModelPricing>>;
+    let liveCatalog = false;
     try {
       catalogPricing = await listCatalogModelPricing(session.access_token);
+      liveCatalog = true;
     } catch (err) {
       console.error("[dashboard-ssr-fail-open]", "models/catalogPricing", err);
       catalogPricing = [];
     }
 
-    const modelsData = buildModelsClientData(catalogPricing);
+    const modelsData = buildModelsClientData(catalogPricing, "en", {
+      live: liveCatalog,
+    });
 
     return <ModelsClient modelsData={modelsData} />;
   } catch (err) {

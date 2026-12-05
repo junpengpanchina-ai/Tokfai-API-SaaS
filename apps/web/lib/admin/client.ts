@@ -71,6 +71,7 @@ export type AdminCreditsAdjustErrorBody = {
 
 export type AdminModelStatus =
   | "available"
+  | "hidden"
   | "disabled"
   | "coming_soon"
   | "archived";
@@ -712,9 +713,51 @@ export async function fetchAdminUsers(
   return Array.isArray(res.data) ? res.data : [];
 }
 
-export async function fetchAdminModels(): Promise<AdminModelListItem[]> {
-  const res = await fetchAdminApi<{ data?: AdminModelListItem[] }>("/admin/models");
-  return Array.isArray(res.data) ? res.data : [];
+export type AdminModelListQuery = {
+  page?: number;
+  limit?: number;
+  search?: string;
+  model_type?: string;
+  status?: string;
+  enabled?: boolean;
+  visible?: boolean;
+  provider?: string;
+};
+
+export type AdminModelListPage = {
+  data: AdminModelListItem[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    page_count: number;
+  };
+};
+
+export async function fetchAdminModels(
+  query: AdminModelListQuery = {}
+): Promise<AdminModelListPage> {
+  const params = new URLSearchParams();
+  params.set("page", String(query.page ?? 1));
+  params.set("limit", String(query.limit ?? 50));
+  if (query.search?.trim()) params.set("search", query.search.trim());
+  if (query.model_type && query.model_type !== "all") {
+    params.set("model_type", query.model_type);
+  }
+  if (query.status && query.status !== "all") params.set("status", query.status);
+  if (typeof query.enabled === "boolean") params.set("enabled", String(query.enabled));
+  if (typeof query.visible === "boolean") params.set("visible", String(query.visible));
+  if (query.provider?.trim()) params.set("provider", query.provider.trim());
+  const res = await fetchAdminApi<AdminModelListPage>(`/admin/models?${params.toString()}`);
+  return {
+    data: Array.isArray(res.data) ? res.data : [],
+    pagination: res.pagination ?? {
+      page: query.page ?? 1,
+      limit: query.limit ?? 50,
+      total: Array.isArray(res.data) ? res.data.length : 0,
+      page_count: 1,
+    },
+  };
 }
 
 export async function createAdminModel(
@@ -783,6 +826,53 @@ export async function syncAdminCatalog(): Promise<SyncCatalogResult> {
       json: {},
     }
   );
+  return res.data;
+}
+
+export type AdminBulkItemResult = {
+  id: string;
+  status: "success" | "skipped" | "failed";
+  reason: string;
+};
+
+export type AdminBulkResult = {
+  dry_run: boolean;
+  action: string;
+  items: AdminBulkItemResult[];
+  success: number;
+  skipped: number;
+  failed: number;
+};
+
+export async function bulkAdminModelAction(body: {
+  action: "import" | "publish" | "unlist" | "disable" | "archive" | "restore";
+  ids: string[];
+  models?: Array<{ id: string; display_name?: string; model_type?: string; provider?: string }>;
+  dry_run?: boolean;
+  idempotency_key: string;
+}): Promise<AdminBulkResult> {
+  const path =
+    body.action === "import" ? "/admin/models/bulk-import" : "/admin/models/bulk-action";
+  const res = await fetchAdminApi<{ data: AdminBulkResult }>(path, {
+    method: "POST",
+    json: body,
+  });
+  return res.data;
+}
+
+export type UpstreamPreviewItem = {
+  id: string;
+  diff: "upstream_only" | "existing" | "changed" | "local_only" | "invalid";
+  reason?: string;
+};
+
+export async function fetchUpstreamModelPreview(): Promise<{
+  counts: Record<string, number>;
+  items: UpstreamPreviewItem[];
+}> {
+  const res = await fetchAdminApi<{
+    data: { counts: Record<string, number>; items: UpstreamPreviewItem[] };
+  }>("/admin/models/upstream-preview?provider=grsai");
   return res.data;
 }
 

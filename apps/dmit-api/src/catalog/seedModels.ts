@@ -295,6 +295,10 @@ function seedVisibility(status: CatalogSeedStatus): {
   };
 }
 
+/**
+ * Inserts missing rows from the built-in static catalog.
+ * This does not call GRSAI and does not refresh live upstream models.
+ */
 export async function syncCatalogModels(): Promise<SyncCatalogResult> {
   const insertedModels: string[] = [];
   const insertedPricing: string[] = [];

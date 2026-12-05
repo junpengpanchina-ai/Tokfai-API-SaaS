@@ -1,0 +1,618 @@
+/**
+ * Model catalog recovery helpers.
+ *
+ * enabled  — API calls are allowed when pricing is also valid.
+ * visible  — listed on /v1/models and customer pages.
+ * pricing.enabled — billing is on.
+ *
+ * visible=false does not by itself reject a call.
+ * Soft unlist/archive only. Callers must not delete model rows.
+ */
+
+export const BULK_MAX_ITEMS = 100;
+export const BULK_BATCH_SIZE = 20;
+export const BULK_MAX_CONCURRENCY = 2;
+export const UPSTREAM_PREVIEW_TIMEOUT_MS = 10_000;
+export const ADMIN_MODELS_DEFAULT_LIMIT = 50;
+export const ADMIN_MODELS_MAX_LIMIT = 200;
+
+export const MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{1,63}$/;
+
+export type UpstreamDiffClass =
+  | "upstream_only"
+  | "existing"
+  | "changed"
+  | "local_only"
+  | "invalid";
+
+export type UpstreamModelIdentity = {
+  id: string;
+  display_name?: string | null;
+  owned_by?: string | null;
+};
+
+export type LocalModelIdentity = {
+  id: string;
+  display_name?: string | null;
+  provider?: string | null;
+};
+
+export type ClassifiedUpstreamModel = {
+  id: string;
+  diff: UpstreamDiffClass;
+  reason?: string;
+};
+
+export type RecoveryModelType = "chat" | "image" | "video" | "other";
+
+export type FlagSnapshot = {
+  enabled: boolean;
+  visible: boolean;
+  pricing_enabled: boolean;
+};
+
+export type RecoveryModel = {
+  id: string;
+  display_name: string;
+  provider: string;
+  model_type: RecoveryModelType;
+  enabled: boolean;
+  visible: boolean;
+  pricing_enabled: boolean;
+  input_credits_per_million_tokens: number;
+  output_credits_per_million_tokens: number;
+  image_credits_per_generation: number;
+  snapshot: FlagSnapshot | null;
+};
+
+export type BulkActionName =
+  | "import"
+  | "publish"
+  | "unlist"
+  | "disable"
+  | "archive"
+  | "restore";
+
+export type BulkItemStatus = "success" | "skipped" | "failed";
+
+export type BulkItemResult = {
+  id: string;
+  status: BulkItemStatus;
+  reason: string;
+};
+
+export type BulkRunResult = {
+  dry_run: boolean;
+  action: BulkActionName;
+  items: BulkItemResult[];
+  success: number;
+  skipped: number;
+  failed: number;
+};
+
+export type CatalogRecoveryRepo = {
+  get(id: string): Promise<RecoveryModel | null>;
+  insertImported(model: RecoveryModel): Promise<void>;
+  save(model: RecoveryModel): Promise<void>;
+};
+
+export type PageQuery = {
+  page?: number;
+  limit?: number;
+  search?: string;
+  model_type?: string;
+  enabled?: boolean;
+  visible?: boolean;
+  provider?: string;
+  status?: string;
+};
+
+export type PageResult<T> = {
+  data: T[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    page_count: number;
+  };
+};
+
+let lastBulkMaxInflight = 0;
+
+export function getLastBulkMaxInflight(): number {
+  return lastBulkMaxInflight;
+}
+
+export function isLegalModelId(id: string): boolean {
+  return MODEL_ID_PATTERN.test(id);
+}
+
+export function isPublicCatalogModel(
+  enabled: boolean | null | undefined,
+  visible: boolean | null | undefined
+): boolean {
+  return enabled === true && visible === true;
+}
+
+export function hasPositiveChatPrice(
+  input: number | null | undefined,
+  output: number | null | undefined
+): boolean {
+  return (input ?? 0) > 0 && (output ?? 0) > 0;
+}
+
+export function hasPositiveImagePrice(fixed: number | null | undefined): boolean {
+  return (fixed ?? 0) > 0;
+}
+
+export function modelHasPublishablePrice(model: {
+  model_type: string | null | undefined;
+  input_credits_per_million_tokens: number | null | undefined;
+  output_credits_per_million_tokens: number | null | undefined;
+  image_credits_per_generation: number | null | undefined;
+}): boolean {
+  if (model.model_type === "image") {
+    return hasPositiveImagePrice(model.image_credits_per_generation);
+  }
+  return hasPositiveChatPrice(
+    model.input_credits_per_million_tokens,
+    model.output_credits_per_million_tokens
+  );
+}
+
+/**
+ * A model may be called when it is enabled and its pricing is turned on
+ * with a positive price. Visibility is not part of this check.
+ */
+export function isModelCallable(model: {
+  enabled: boolean | null | undefined;
+  pricing_enabled: boolean | null | undefined;
+  model_type: string | null | undefined;
+  input_credits_per_million_tokens: number | null | undefined;
+  output_credits_per_million_tokens: number | null | undefined;
+  image_credits_per_generation: number | null | undefined;
+}): boolean {
+  if (model.enabled !== true || model.pricing_enabled !== true) return false;
+  return modelHasPublishablePrice(model);
+}
+
+/** Block publishing or turning billing on when the price is missing. */
+export function publicationBlockReason(model: {
+  enabled: boolean;
+  visible: boolean;
+  pricing_enabled: boolean;
+  model_type: string | null | undefined;
+  input_credits_per_million_tokens: number | null | undefined;
+  output_credits_per_million_tokens: number | null | undefined;
+  image_credits_per_generation: number | null | undefined;
+}): "pricing_required" | null {
+  const wouldPublish = model.enabled && model.visible;
+  const wouldCharge = model.enabled && model.pricing_enabled;
+  if (!wouldPublish && !wouldCharge) return null;
+  if (!model.pricing_enabled) return "pricing_required";
+  return modelHasPublishablePrice(model) ? null : "pricing_required";
+}
+
+export function classifyUpstreamModels(
+  upstream: UpstreamModelIdentity[],
+  local: LocalModelIdentity[]
+): ClassifiedUpstreamModel[] {
+  const localById = new Map(local.map((row) => [row.id, row]));
+  const seenUpstream = new Set<string>();
+  const rows: ClassifiedUpstreamModel[] = [];
+
+  for (const item of upstream) {
+    const id = item.id?.trim() ?? "";
+    if (!isLegalModelId(id)) {
+      rows.push({
+        id: id || "(empty)",
+        diff: "invalid",
+        reason: "invalid_model_id",
+      });
+      continue;
+    }
+    seenUpstream.add(id);
+    const current = localById.get(id);
+    if (!current) {
+      rows.push({ id, diff: "upstream_only" });
+      continue;
+    }
+    const upstreamName = (item.display_name ?? item.owned_by ?? "").trim();
+    const localName = (current.display_name ?? current.provider ?? "").trim();
+    if (upstreamName && localName && upstreamName !== localName) {
+      rows.push({ id, diff: "changed", reason: "display_name" });
+      continue;
+    }
+    rows.push({ id, diff: "existing" });
+  }
+
+  for (const row of local) {
+    if (!seenUpstream.has(row.id)) {
+      rows.push({ id: row.id, diff: "local_only" });
+    }
+  }
+
+  return rows;
+}
+
+export function pageModels<T extends { id: string; display_name?: string | null; provider?: string | null; model_type?: string | null; enabled?: boolean | null; visible?: boolean | null }>(
+  models: T[],
+  query: PageQuery
+): PageResult<T> {
+  const limit = clampLimit(query.limit);
+  const page = clampPage(query.page);
+  const search = (query.search ?? "").trim().toLowerCase();
+
+  const filtered = models.filter((model) => {
+    if (query.model_type && model.model_type !== query.model_type) return false;
+    if (query.provider && model.provider !== query.provider) return false;
+    if (typeof query.enabled === "boolean" && model.enabled !== query.enabled) {
+      return false;
+    }
+    if (typeof query.visible === "boolean" && model.visible !== query.visible) {
+      return false;
+    }
+    if (query.status === "available" && !(model.enabled && model.visible)) return false;
+    if (query.status === "hidden" && !(model.enabled && !model.visible)) return false;
+    if (query.status === "coming_soon" && !(!model.enabled && model.visible)) {
+      return false;
+    }
+    if (query.status === "archived" && !(!model.enabled && !model.visible)) {
+      return false;
+    }
+    if (query.status === "disabled" && model.enabled !== false) return false;
+    if (!search) return true;
+    return (
+      model.id.toLowerCase().includes(search) ||
+      (model.display_name ?? "").toLowerCase().includes(search) ||
+      (model.provider ?? "").toLowerCase().includes(search)
+    );
+  });
+
+  const start = (page - 1) * limit;
+  const data = filtered.slice(start, start + limit);
+  const total = filtered.length;
+  return {
+    data,
+    pagination: {
+      page,
+      limit,
+      total,
+      page_count: Math.max(1, Math.ceil(total / limit)),
+    },
+  };
+}
+
+export function clampLimit(limit: number | undefined): number {
+  if (!Number.isFinite(limit) || !limit || limit < 1) return ADMIN_MODELS_DEFAULT_LIMIT;
+  return Math.min(ADMIN_MODELS_MAX_LIMIT, Math.trunc(limit));
+}
+
+export function clampPage(page: number | undefined): number {
+  if (!Number.isFinite(page) || !page || page < 1) return 1;
+  return Math.trunc(page);
+}
+
+export function sanitizeSearch(raw: string | undefined): string {
+  return (raw ?? "").replace(/[%_,()*\\]/g, "").trim().slice(0, 80);
+}
+
+function snapshotOf(model: RecoveryModel): FlagSnapshot {
+  return {
+    enabled: model.enabled,
+    visible: model.visible,
+    pricing_enabled: model.pricing_enabled,
+  };
+}
+
+function blankImport(input: {
+  id: string;
+  display_name?: string;
+  provider?: string;
+  model_type?: RecoveryModelType;
+}): RecoveryModel {
+  return {
+    id: input.id,
+    display_name: input.display_name?.trim() || input.id,
+    provider: input.provider?.trim() || "grsai",
+    model_type: input.model_type === "image" ? "image" : "chat",
+    enabled: false,
+    visible: false,
+    pricing_enabled: false,
+    input_credits_per_million_tokens: 0,
+    output_credits_per_million_tokens: 0,
+    image_credits_per_generation: 0,
+    snapshot: null,
+  };
+}
+
+async function applyOne(
+  action: BulkActionName,
+  id: string,
+  repo: CatalogRecoveryRepo,
+  draft: RecoveryModel | null,
+  dryRun: boolean
+): Promise<BulkItemResult> {
+  if (!isLegalModelId(id)) {
+    return { id: id || "(empty)", status: "failed", reason: "invalid_model_id" };
+  }
+
+  if (action === "import") {
+    const existing = await repo.get(id);
+    if (existing) {
+      return { id, status: "skipped", reason: "duplicate_model" };
+    }
+    const created: RecoveryModel = {
+      ...(draft ?? blankImport({ id })),
+      id,
+      enabled: false,
+      visible: false,
+      pricing_enabled: false,
+      input_credits_per_million_tokens: 0,
+      output_credits_per_million_tokens: 0,
+      image_credits_per_generation: 0,
+      snapshot: null,
+    };
+    if (!dryRun) {
+      try {
+        await repo.insertImported(created);
+      } catch (error) {
+        return { id, status: "failed", reason: safeBulkError(error) };
+      }
+    }
+    return { id, status: "success", reason: "imported_disabled" };
+  }
+
+  const current = await repo.get(id);
+  if (!current) return { id, status: "failed", reason: "model_not_found" };
+
+  if (action === "publish") {
+    const next: RecoveryModel = {
+      ...current,
+      enabled: true,
+      visible: true,
+      pricing_enabled: true,
+    };
+    if (publicationBlockReason(next)) {
+      return { id, status: "failed", reason: "pricing_required" };
+    }
+    if (!dryRun) {
+      try {
+        await repo.save(next);
+      } catch (error) {
+        return { id, status: "failed", reason: safeBulkError(error) };
+      }
+    }
+    return { id, status: "success", reason: "published" };
+  }
+
+  if (action === "unlist") {
+    const next: RecoveryModel = {
+      ...current,
+      visible: false,
+      snapshot: snapshotOf(current),
+    };
+    if (!dryRun) {
+      try {
+        await repo.save(next);
+      } catch (error) {
+        return { id, status: "failed", reason: safeBulkError(error) };
+      }
+    }
+    return { id, status: "success", reason: "unlisted" };
+  }
+
+  if (action === "disable") {
+    const next: RecoveryModel = {
+      ...current,
+      enabled: false,
+      pricing_enabled: false,
+      snapshot: snapshotOf(current),
+    };
+    if (!dryRun) {
+      try {
+        await repo.save(next);
+      } catch (error) {
+        return { id, status: "failed", reason: safeBulkError(error) };
+      }
+    }
+    return { id, status: "success", reason: "disabled" };
+  }
+
+  if (action === "archive") {
+    const next: RecoveryModel = {
+      ...current,
+      enabled: false,
+      visible: false,
+      pricing_enabled: false,
+      snapshot: snapshotOf(current),
+    };
+    if (!dryRun) {
+      try {
+        await repo.save(next);
+      } catch (error) {
+        return { id, status: "failed", reason: safeBulkError(error) };
+      }
+    }
+    return { id, status: "success", reason: "archived" };
+  }
+
+  const previous = current.snapshot;
+  if (!previous) {
+    return { id, status: "failed", reason: "missing_snapshot" };
+  }
+  const restored: RecoveryModel = {
+    ...current,
+    ...previous,
+    snapshot: null,
+  };
+  if (publicationBlockReason(restored)) {
+    return { id, status: "failed", reason: "pricing_required" };
+  }
+  if (!dryRun) {
+    try {
+      await repo.save(restored);
+    } catch (error) {
+      return { id, status: "failed", reason: safeBulkError(error) };
+    }
+  }
+  return { id, status: "success", reason: "restored" };
+}
+
+function safeBulkError(error: unknown): string {
+  const message = error instanceof Error ? error.message : "write_failed";
+  if (
+    message === "pricing_required" ||
+    message === "model_not_found" ||
+    message === "invalid_model_id" ||
+    message === "duplicate_model" ||
+    message === "model_already_exists"
+  ) {
+    return message === "model_already_exists" ? "duplicate_model" : message;
+  }
+  return "write_failed";
+}
+
+export async function runBulkAction(args: {
+  action: BulkActionName;
+  ids: string[];
+  drafts?: RecoveryModel[];
+  dryRun?: boolean;
+  repo: CatalogRecoveryRepo;
+}): Promise<BulkRunResult | { error: "too_many_models" }> {
+  if (args.ids.length > BULK_MAX_ITEMS) return { error: "too_many_models" };
+  const dryRun = args.dryRun === true;
+  const drafts = new Map((args.drafts ?? []).map((row) => [row.id, row]));
+  const items: BulkItemResult[] = [];
+  lastBulkMaxInflight = 0;
+
+  for (let offset = 0; offset < args.ids.length; offset += BULK_BATCH_SIZE) {
+    const batch = args.ids.slice(offset, offset + BULK_BATCH_SIZE);
+    const batchResults = await mapLimited(batch, BULK_MAX_CONCURRENCY, (id) =>
+      applyOne(args.action, id, args.repo, drafts.get(id) ?? null, dryRun)
+    );
+    items.push(...batchResults);
+  }
+
+  return {
+    dry_run: dryRun,
+    action: args.action,
+    items,
+    success: items.filter((row) => row.status === "success").length,
+    skipped: items.filter((row) => row.status === "skipped").length,
+    failed: items.filter((row) => row.status === "failed").length,
+  };
+}
+
+async function mapLimited<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  let inflight = 0;
+
+  async function worker(): Promise<void> {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      inflight += 1;
+      lastBulkMaxInflight = Math.max(lastBulkMaxInflight, inflight);
+      await Promise.resolve();
+      try {
+        results[index] = await fn(items[index]!);
+      } finally {
+        inflight -= 1;
+      }
+    }
+  }
+
+  const workers = Math.min(limit, items.length);
+  await Promise.all(Array.from({ length: workers }, () => worker()));
+  return results;
+}
+
+export function redactSecret(value: string, secret: string | undefined): string {
+  if (!secret || secret.length < 4) return value.replace(/Bearer\s+\S+/gi, "Bearer [redacted]");
+  return value.split(secret).join("[redacted]").replace(/Bearer\s+\S+/gi, "Bearer [redacted]");
+}
+
+export type UpstreamPreviewFetchResult =
+  | { ok: true; models: UpstreamModelIdentity[] }
+  | { ok: false; error: "upstream_not_configured" | "upstream_unavailable" };
+
+/**
+ * Read upstream /v1/models. One retry. Timeout is 10 seconds per attempt.
+ * The API key is never returned and is stripped from error text.
+ */
+export async function fetchUpstreamModelList(args: {
+  baseUrl: string | undefined;
+  apiKey: string | undefined;
+  fetcher?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<UpstreamPreviewFetchResult> {
+  const base = args.baseUrl?.trim();
+  const apiKey = args.apiKey?.trim();
+  if (!base || !apiKey) return { ok: false, error: "upstream_not_configured" };
+
+  const root = base.replace(/\/+$/, "").replace(/\/v1$/, "");
+  const url = `${root}/v1/models`;
+  const fetcher = args.fetcher ?? fetch;
+  const timeoutMs = args.timeoutMs ?? UPSTREAM_PREVIEW_TIMEOUT_MS;
+  let lastError = "upstream_unavailable";
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetcher(url, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      if (!response.ok) {
+        lastError = redactSecret(`upstream_http_${response.status}`, apiKey);
+        continue;
+      }
+      const parsed = JSON.parse(text) as { data?: Array<Record<string, unknown>> };
+      const models = Array.isArray(parsed.data) ? parsed.data : [];
+      return {
+        ok: true,
+        models: models.map((row) => ({
+          id: typeof row.id === "string" ? row.id : "",
+          display_name:
+            typeof row.display_name === "string"
+              ? row.display_name
+              : typeof row.id === "string"
+                ? row.id
+                : null,
+          owned_by: typeof row.owned_by === "string" ? row.owned_by : null,
+        })),
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "upstream_unavailable";
+      lastError = redactSecret(message, apiKey);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (lastError.includes(apiKey)) {
+    return { ok: false, error: "upstream_unavailable" };
+  }
+  return { ok: false, error: "upstream_unavailable" };
+}
+
+export function summarizeBulk(items: BulkItemResult[]): {
+  success: number;
+  skipped: number;
+  failed: number;
+} {
+  return {
+    success: items.filter((row) => row.status === "success").length,
+    skipped: items.filter((row) => row.status === "skipped").length,
+    failed: items.filter((row) => row.status === "failed").length,
+  };
+}
