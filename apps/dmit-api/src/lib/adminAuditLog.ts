@@ -3,7 +3,13 @@ import { randomUUID } from "node:crypto";
 import { log } from "../logger.js";
 import { supabase } from "../supabase.js";
 
-export type AdminAuditStatus = "succeeded" | "failed";
+export type AdminAuditStatus = "pending" | "succeeded" | "failed";
+
+export type AuditWriteResult = {
+  ok: boolean;
+  duplicate: boolean;
+  id: string | null;
+};
 
 function buildDefaultIdempotencyKey(action: string): string {
   const random = randomUUID().replace(/-/g, "").slice(0, 8);
@@ -26,7 +32,7 @@ export async function recordAdminAuditLog(args: {
   ipAddress?: string | null;
   userAgent?: string | null;
   idempotencyKey?: string;
-}): Promise<string | null> {
+}): Promise<AuditWriteResult> {
   const idempotencyKey = (
     args.idempotencyKey?.trim() || buildDefaultIdempotencyKey(args.action)
   ).slice(0, 128);
@@ -64,8 +70,42 @@ export async function recordAdminAuditLog(args: {
       message: error.message,
       route: `audit:${args.action}`,
     });
-    return null;
+    return {
+      ok: false,
+      duplicate: error.code === "23505",
+      id: null,
+    };
   }
 
-  return typeof data?.id === "string" ? data.id : null;
+  return {
+    ok: true,
+    duplicate: false,
+    id: typeof data?.id === "string" ? data.id : null,
+  };
+}
+
+export async function completeAdminAuditLog(args: {
+  actorUserId: string;
+  idempotencyKey: string;
+  resultPayload: Record<string, unknown>;
+}): Promise<boolean> {
+  const { error } = await supabase()
+    .from("admin_audit_logs")
+    .update({
+      status: "succeeded",
+      result_payload: toJsonSafe(args.resultPayload),
+      completed_at: new Date().toISOString(),
+    })
+    .eq("actor_user_id", args.actorUserId)
+    .eq("idempotency_key", args.idempotencyKey);
+
+  if (error) {
+    log.error("admin_audit_complete_failed", {
+      code: "admin_audit_complete_failed",
+      message: error.message,
+      route: "audit:complete",
+    });
+    return false;
+  }
+  return true;
 }

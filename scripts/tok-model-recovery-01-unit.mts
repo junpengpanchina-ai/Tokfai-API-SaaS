@@ -4,17 +4,29 @@
  */
 import assert from "node:assert/strict";
 
+import { readFileSync } from "node:fs";
+
 import {
+  adminModelQueryRange,
   classifyUpstreamModels,
+  deriveBulkAuditKey,
   fetchUpstreamModelList,
   getLastBulkMaxInflight,
+  isCustomerCatalogModel,
   isModelCallable,
   isPublicCatalogModel,
   pageModels,
   runBulkAction,
+  runIdempotentBulk,
+  selectRecoverySnapshot,
+  shouldStoreRecoverySnapshot,
   BULK_MAX_CONCURRENCY,
+  BULK_MAX_ITEMS,
+  BULK_BATCH_SIZE,
+  type BulkAuditStore,
   type CatalogRecoveryRepo,
   type RecoveryModel,
+  type StoredBulkAudit,
 } from "../apps/dmit-api/src/catalog/modelCatalogRecovery.ts";
 
 function model(partial: Partial<RecoveryModel> & { id: string }): RecoveryModel {
@@ -25,6 +37,7 @@ function model(partial: Partial<RecoveryModel> & { id: string }): RecoveryModel 
     enabled: false,
     visible: false,
     pricing_enabled: false,
+    pricing_visible: false,
     input_credits_per_million_tokens: 0,
     output_credits_per_million_tokens: 0,
     image_credits_per_generation: 0,
@@ -262,6 +275,287 @@ const tooMany = await runBulkAction({
   repo: memoryRepo(),
 });
 assert.deepEqual(tooMany, { error: "too_many_models" });
+
+const publishedFlags = {
+  enabled: true,
+  visible: true,
+  pricing_enabled: true,
+  pricing_visible: true,
+};
+assert.equal(shouldStoreRecoverySnapshot("models.archive"), true);
+assert.equal(shouldStoreRecoverySnapshot("models.update"), false);
+assert.equal(shouldStoreRecoverySnapshot("models.publish"), false);
+assert.equal(shouldStoreRecoverySnapshot("models.restore"), false);
+assert.deepEqual(
+  selectRecoverySnapshot([
+    {
+      action: "models.update",
+      previous: {
+        enabled: false,
+        visible: false,
+        pricing_enabled: false,
+        pricing_visible: false,
+      },
+    },
+    { action: "models.archive", previous: publishedFlags },
+  ]),
+  publishedFlags
+);
+assert.equal(
+  selectRecoverySnapshot([
+    { action: "models.restore", previous: null },
+    { action: "models.archive", previous: publishedFlags },
+  ]),
+  null
+);
+
+const lifecycle = memoryRepo();
+const imported = await runBulkAction({
+  action: "import",
+  ids: ["live-chat"],
+  repo: lifecycle,
+});
+assert.ok(!("error" in imported));
+const importedRow = lifecycle.rows.get("live-chat");
+assert.ok(importedRow);
+assert.equal(importedRow.enabled, false);
+assert.equal(importedRow.visible, false);
+assert.equal(importedRow.pricing_enabled, false);
+assert.equal(importedRow.pricing_visible, false);
+assert.equal(isModelCallable(importedRow), false);
+assert.equal(isPublicCatalogModel(importedRow.enabled, importedRow.visible), false);
+assert.equal(isCustomerCatalogModel(importedRow), false);
+importedRow.input_credits_per_million_tokens = 11;
+importedRow.output_credits_per_million_tokens = 13;
+const publishedResult = await runBulkAction({
+  action: "publish",
+  ids: ["live-chat"],
+  repo: lifecycle,
+});
+assert.ok(!("error" in publishedResult));
+const publicRow = lifecycle.rows.get("live-chat")!;
+assert.equal(isPublicCatalogModel(publicRow.enabled, publicRow.visible), true);
+assert.equal(isCustomerCatalogModel(publicRow), true);
+await runBulkAction({ action: "unlist", ids: ["live-chat"], repo: lifecycle });
+const hiddenRow = lifecycle.rows.get("live-chat")!;
+assert.equal(isPublicCatalogModel(hiddenRow.enabled, hiddenRow.visible), false);
+assert.equal(isCustomerCatalogModel(hiddenRow), false);
+assert.equal(hiddenRow.enabled, true);
+assert.equal(hiddenRow.pricing_enabled, true);
+assert.equal(hiddenRow.pricing_visible, false);
+assert.equal(isModelCallable(hiddenRow), true);
+await runBulkAction({ action: "disable", ids: ["live-chat"], repo: lifecycle });
+assert.equal(isModelCallable(lifecycle.rows.get("live-chat")!), false);
+assert.equal(lifecycle.rows.get("live-chat")?.pricing_visible, false);
+
+const restoreSource = memoryRepo([
+  model({
+    id: "restore-chat",
+    display_name: "Before",
+    ...publishedFlags,
+    input_credits_per_million_tokens: 8,
+    output_credits_per_million_tokens: 9,
+  }),
+]);
+await runBulkAction({ action: "archive", ids: ["restore-chat"], repo: restoreSource });
+const archived = restoreSource.rows.get("restore-chat")!;
+assert.deepEqual(archived.snapshot, publishedFlags);
+archived.display_name = "Renamed";
+const restoredAfterEdit = await runBulkAction({
+  action: "restore",
+  ids: ["restore-chat"],
+  repo: restoreSource,
+});
+assert.ok(!("error" in restoredAfterEdit));
+const restoredRow = restoreSource.rows.get("restore-chat")!;
+assert.equal(restoredRow.display_name, "Renamed");
+assert.equal(restoredRow.enabled, true);
+assert.equal(restoredRow.visible, true);
+assert.equal(restoredRow.pricing_enabled, true);
+assert.equal(restoredRow.pricing_visible, true);
+assert.equal(restoredRow.snapshot, null);
+
+function memoryAudits(): BulkAuditStore & { rows: Map<string, StoredBulkAudit> } {
+  const rows = new Map<string, StoredBulkAudit>();
+  return {
+    rows,
+    async claim(record) {
+      if (record.phase === "pricing" && record.index === 3) {
+        throw new Error("child_audit_failed");
+      }
+      if (rows.has(record.key)) return "duplicate";
+      rows.set(record.key, { ...record });
+      return "claimed";
+    },
+    async read(key) {
+      return rows.get(key) ?? null;
+    },
+    async complete(key, bulk) {
+      const row = rows.get(key);
+      if (!row) return false;
+      row.status = "succeeded";
+      row.bulk = bulk;
+      return true;
+    },
+  };
+}
+
+const bulkKey = "bulk-request-20";
+const auditStore = memoryAudits();
+const auditedRows = new Map<string, RecoveryModel>();
+let auditedWrites = 0;
+const auditedRepo: CatalogRecoveryRepo = {
+  async get(id) {
+    const row = auditedRows.get(id);
+    return row ? structuredClone(row) : null;
+  },
+  async insertImported() {
+    throw new Error("not used");
+  },
+  async save(row, meta) {
+    auditedWrites += 1;
+    auditedRows.set(row.id, structuredClone(row));
+    if (!meta) return;
+    const modelKey = deriveBulkAuditKey({
+      bulkKey,
+      action: meta.action,
+      modelId: row.id,
+      index: meta.index,
+      phase: "model",
+    });
+    const pricingKey = deriveBulkAuditKey({
+      bulkKey,
+      action: meta.action,
+      modelId: row.id,
+      index: meta.index,
+      phase: "pricing",
+    });
+    assert.notEqual(modelKey, pricingKey);
+    assert.notEqual(modelKey, bulkKey);
+    assert.ok(modelKey.includes(bulkKey));
+    assert.ok(modelKey.includes(String(meta.index)));
+    assert.ok(modelKey.endsWith(":model"));
+    assert.ok(pricingKey.endsWith(":pricing"));
+    await auditStore.claim({
+      key: modelKey,
+      action: "models.unlist",
+      resourceId: row.id,
+      phase: "model",
+      status: "succeeded",
+      modelId: row.id,
+      index: meta.index,
+    });
+    try {
+      await auditStore.claim({
+        key: pricingKey,
+        action: "model_pricing.update",
+        resourceId: row.id,
+        phase: "pricing",
+        status: "succeeded",
+        modelId: row.id,
+        index: meta.index,
+      });
+    } catch {
+      assert.equal(meta.index, 3);
+    }
+  },
+};
+for (let index = 0; index < 20; index += 1) {
+  auditedRows.set(
+    `item-${index}`,
+    model({
+      id: `item-${index}`,
+      enabled: true,
+      visible: true,
+      pricing_enabled: true,
+      pricing_visible: true,
+      input_credits_per_million_tokens: 2,
+      output_credits_per_million_tokens: 3,
+    })
+  );
+}
+const firstBulk = await runIdempotentBulk({
+  bulkKey,
+  action: "unlist",
+  ids: Array.from({ length: 20 }, (_, index) => `item-${index}`),
+  repo: auditedRepo,
+  audits: auditStore,
+});
+assert.equal(firstBulk.ok, true);
+if (!firstBulk.ok) throw new Error("bulk");
+assert.equal(firstBulk.replayed, false);
+assert.equal(firstBulk.result.success, 20);
+assert.equal(auditStore.rows.get(bulkKey)?.status, "succeeded");
+const modelKeys = [...auditStore.rows.values()].filter((row) => row.phase === "model");
+const pricingKeys = [...auditStore.rows.values()].filter((row) => row.phase === "pricing");
+assert.equal(modelKeys.length, 20);
+assert.equal(pricingKeys.length, 19);
+assert.equal(new Set(modelKeys.map((row) => row.key)).size, 20);
+assert.equal(new Set(pricingKeys.map((row) => row.key)).size, 19);
+const writesAfterFirst = auditedWrites;
+const replay = await runIdempotentBulk({
+  bulkKey,
+  action: "unlist",
+  ids: Array.from({ length: 20 }, (_, index) => `item-${index}`),
+  repo: auditedRepo,
+  audits: auditStore,
+});
+assert.equal(replay.ok, true);
+if (!replay.ok) throw new Error("replay");
+assert.equal(replay.replayed, true);
+assert.equal(auditedWrites, writesAfterFirst);
+assert.equal(BULK_MAX_ITEMS, 100);
+assert.equal(BULK_BATCH_SIZE, 20);
+assert.equal(BULK_MAX_CONCURRENCY, 2);
+
+const longKey = deriveBulkAuditKey({
+  bulkKey: "k".repeat(180),
+  action: "publish",
+  modelId: "very-long-model-id",
+  index: 4,
+  phase: "pricing",
+});
+const longKeyAgain = deriveBulkAuditKey({
+  bulkKey: "k".repeat(180),
+  action: "publish",
+  modelId: "very-long-model-id",
+  index: 4,
+  phase: "pricing",
+});
+const longModelKey = deriveBulkAuditKey({
+  bulkKey: "k".repeat(180),
+  action: "publish",
+  modelId: "very-long-model-id",
+  index: 4,
+  phase: "model",
+});
+assert.equal(longKey, longKeyAgain);
+assert.ok(longKey.length <= 128);
+assert.notEqual(longKey, longModelKey);
+assert.equal(longKey.includes("k".repeat(180)), false);
+
+const pageRange = adminModelQueryRange(10, 50);
+assert.equal(pageRange.from, 450);
+assert.equal(pageRange.to, 499);
+assert.equal(pageRange.to - pageRange.from + 1, 50);
+const listSource = readFileSync(
+  new URL("../apps/dmit-api/src/routes/adminModels.ts", import.meta.url),
+  "utf8"
+);
+const listFn = listSource.slice(
+  listSource.indexOf("export async function listAdminModelsPage"),
+  listSource.indexOf("export async function loadModelFlagSnapshot")
+);
+assert.ok(listFn.includes(".range(range.from, range.to)"));
+assert.equal(listFn.includes(".slice("), false);
+assert.equal(listFn.includes("listAdminModels()"), false);
+const patchFn = listSource.slice(
+  listSource.indexOf("async function applyModelPatch"),
+  listSource.indexOf("export async function createAdminModel")
+);
+assert.ok(patchFn.includes("rollback"));
+assert.ok(patchFn.includes("pricingError"));
+assert.ok(patchFn.includes("enabled: rollback.enabled"));
 
 console.log("TOKFAI_TOK_MODEL_RECOVERY_01_UNIT_PASS");
 console.log(JSON.stringify({

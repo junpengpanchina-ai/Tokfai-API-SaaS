@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * Model catalog recovery helpers.
  *
@@ -49,7 +51,42 @@ export type FlagSnapshot = {
   enabled: boolean;
   visible: boolean;
   pricing_enabled: boolean;
+  pricing_visible: boolean;
 };
+
+export const RECOVERY_SNAPSHOT_ACTIONS = [
+  "models.unlist",
+  "models.disable",
+  "models.archive",
+] as const;
+
+export function shouldStoreRecoverySnapshot(action: string): boolean {
+  return (RECOVERY_SNAPSHOT_ACTIONS as readonly string[]).includes(action);
+}
+
+/**
+ * Newest-first audit rows. A later restore consumes the snapshot.
+ * Publish and ordinary edits are not snapshot sources.
+ */
+export function selectRecoverySnapshot(
+  eventsNewestFirst: Array<{ action: string; previous?: FlagSnapshot | null }>
+): FlagSnapshot | null {
+  for (const event of eventsNewestFirst) {
+    if (event.action === "models.restore") return null;
+    if (!shouldStoreRecoverySnapshot(event.action)) continue;
+    const previous = event.previous;
+    if (
+      previous &&
+      typeof previous.enabled === "boolean" &&
+      typeof previous.visible === "boolean" &&
+      typeof previous.pricing_enabled === "boolean" &&
+      typeof previous.pricing_visible === "boolean"
+    ) {
+      return previous;
+    }
+  }
+  return null;
+}
 
 export type RecoveryModel = {
   id: string;
@@ -59,6 +96,7 @@ export type RecoveryModel = {
   enabled: boolean;
   visible: boolean;
   pricing_enabled: boolean;
+  pricing_visible: boolean;
   input_credits_per_million_tokens: number;
   output_credits_per_million_tokens: number;
   image_credits_per_generation: number;
@@ -90,10 +128,15 @@ export type BulkRunResult = {
   failed: number;
 };
 
+export type BulkWriteMeta = {
+  index: number;
+  action: BulkActionName;
+};
+
 export type CatalogRecoveryRepo = {
   get(id: string): Promise<RecoveryModel | null>;
-  insertImported(model: RecoveryModel): Promise<void>;
-  save(model: RecoveryModel): Promise<void>;
+  insertImported(model: RecoveryModel, meta?: BulkWriteMeta): Promise<void>;
+  save(model: RecoveryModel, meta?: BulkWriteMeta): Promise<void>;
 };
 
 export type PageQuery = {
@@ -132,6 +175,51 @@ export function isPublicCatalogModel(
   visible: boolean | null | undefined
 ): boolean {
   return enabled === true && visible === true;
+}
+
+/** Customer Models page source: public model plus visible, enabled pricing. */
+export function isCustomerCatalogModel(model: {
+  enabled: boolean | null | undefined;
+  visible: boolean | null | undefined;
+  pricing_enabled: boolean | null | undefined;
+  pricing_visible: boolean | null | undefined;
+  model_type: string | null | undefined;
+  input_credits_per_million_tokens: number | null | undefined;
+  output_credits_per_million_tokens: number | null | undefined;
+  image_credits_per_generation: number | null | undefined;
+}): boolean {
+  return (
+    isPublicCatalogModel(model.enabled, model.visible) &&
+    model.pricing_enabled === true &&
+    model.pricing_visible === true &&
+    modelHasPublishablePrice(model)
+  );
+}
+
+export function adminModelQueryRange(
+  page: number | undefined,
+  limit: number | undefined
+): { from: number; to: number; limit: number; page: number } {
+  const safeLimit = clampLimit(limit);
+  const safePage = clampPage(page);
+  const from = (safePage - 1) * safeLimit;
+  return { from, to: from + safeLimit - 1, limit: safeLimit, page: safePage };
+}
+
+const AUDIT_KEY_MAX = 128;
+
+/** Stable child audit key. Hashes only when the raw key exceeds 128 characters. */
+export function deriveBulkAuditKey(args: {
+  bulkKey: string;
+  action: string;
+  modelId: string;
+  index: number;
+  phase: string;
+}): string {
+  const raw = `${args.bulkKey}:${args.action}:${args.modelId}:${args.index}:${args.phase}`;
+  if (raw.length <= AUDIT_KEY_MAX) return raw;
+  const digest = createHash("sha256").update(raw).digest("hex");
+  return `b1-${digest}`.slice(0, AUDIT_KEY_MAX);
 }
 
 export function hasPositiveChatPrice(
@@ -302,6 +390,7 @@ function snapshotOf(model: RecoveryModel): FlagSnapshot {
     enabled: model.enabled,
     visible: model.visible,
     pricing_enabled: model.pricing_enabled,
+    pricing_visible: model.pricing_visible,
   };
 }
 
@@ -319,6 +408,7 @@ function blankImport(input: {
     enabled: false,
     visible: false,
     pricing_enabled: false,
+    pricing_visible: false,
     input_credits_per_million_tokens: 0,
     output_credits_per_million_tokens: 0,
     image_credits_per_generation: 0,
@@ -331,7 +421,8 @@ async function applyOne(
   id: string,
   repo: CatalogRecoveryRepo,
   draft: RecoveryModel | null,
-  dryRun: boolean
+  dryRun: boolean,
+  index: number
 ): Promise<BulkItemResult> {
   if (!isLegalModelId(id)) {
     return { id: id || "(empty)", status: "failed", reason: "invalid_model_id" };
@@ -348,6 +439,7 @@ async function applyOne(
       enabled: false,
       visible: false,
       pricing_enabled: false,
+      pricing_visible: false,
       input_credits_per_million_tokens: 0,
       output_credits_per_million_tokens: 0,
       image_credits_per_generation: 0,
@@ -355,7 +447,7 @@ async function applyOne(
     };
     if (!dryRun) {
       try {
-        await repo.insertImported(created);
+        await repo.insertImported(created, { index, action });
       } catch (error) {
         return { id, status: "failed", reason: safeBulkError(error) };
       }
@@ -372,13 +464,15 @@ async function applyOne(
       enabled: true,
       visible: true,
       pricing_enabled: true,
+      pricing_visible: true,
+      snapshot: null,
     };
     if (publicationBlockReason(next)) {
       return { id, status: "failed", reason: "pricing_required" };
     }
     if (!dryRun) {
       try {
-        await repo.save(next);
+        await repo.save(next, { index, action });
       } catch (error) {
         return { id, status: "failed", reason: safeBulkError(error) };
       }
@@ -390,11 +484,12 @@ async function applyOne(
     const next: RecoveryModel = {
       ...current,
       visible: false,
+      pricing_visible: false,
       snapshot: snapshotOf(current),
     };
     if (!dryRun) {
       try {
-        await repo.save(next);
+        await repo.save(next, { index, action });
       } catch (error) {
         return { id, status: "failed", reason: safeBulkError(error) };
       }
@@ -406,12 +501,14 @@ async function applyOne(
     const next: RecoveryModel = {
       ...current,
       enabled: false,
+      visible: false,
       pricing_enabled: false,
+      pricing_visible: false,
       snapshot: snapshotOf(current),
     };
     if (!dryRun) {
       try {
-        await repo.save(next);
+        await repo.save(next, { index, action });
       } catch (error) {
         return { id, status: "failed", reason: safeBulkError(error) };
       }
@@ -425,11 +522,12 @@ async function applyOne(
       enabled: false,
       visible: false,
       pricing_enabled: false,
+      pricing_visible: false,
       snapshot: snapshotOf(current),
     };
     if (!dryRun) {
       try {
-        await repo.save(next);
+        await repo.save(next, { index, action });
       } catch (error) {
         return { id, status: "failed", reason: safeBulkError(error) };
       }
@@ -443,7 +541,10 @@ async function applyOne(
   }
   const restored: RecoveryModel = {
     ...current,
-    ...previous,
+    enabled: previous.enabled,
+    visible: previous.visible,
+    pricing_enabled: previous.pricing_enabled,
+    pricing_visible: previous.pricing_visible,
     snapshot: null,
   };
   if (publicationBlockReason(restored)) {
@@ -451,7 +552,7 @@ async function applyOne(
   }
   if (!dryRun) {
     try {
-      await repo.save(restored);
+      await repo.save(restored, { index, action });
     } catch (error) {
       return { id, status: "failed", reason: safeBulkError(error) };
     }
@@ -488,8 +589,15 @@ export async function runBulkAction(args: {
 
   for (let offset = 0; offset < args.ids.length; offset += BULK_BATCH_SIZE) {
     const batch = args.ids.slice(offset, offset + BULK_BATCH_SIZE);
-    const batchResults = await mapLimited(batch, BULK_MAX_CONCURRENCY, (id) =>
-      applyOne(args.action, id, args.repo, drafts.get(id) ?? null, dryRun)
+    const batchResults = await mapLimited(batch, BULK_MAX_CONCURRENCY, (id, batchIndex) =>
+      applyOne(
+        args.action,
+        id,
+        args.repo,
+        drafts.get(id) ?? null,
+        dryRun,
+        offset + batchIndex
+      )
     );
     items.push(...batchResults);
   }
@@ -507,7 +615,7 @@ export async function runBulkAction(args: {
 async function mapLimited<T, R>(
   items: T[],
   limit: number,
-  fn: (item: T) => Promise<R>
+  fn: (item: T, index: number) => Promise<R>
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let cursor = 0;
@@ -521,7 +629,7 @@ async function mapLimited<T, R>(
       lastBulkMaxInflight = Math.max(lastBulkMaxInflight, inflight);
       await Promise.resolve();
       try {
-        results[index] = await fn(items[index]!);
+        results[index] = await fn(items[index]!, index);
       } finally {
         inflight -= 1;
       }
@@ -531,6 +639,74 @@ async function mapLimited<T, R>(
   const workers = Math.min(limit, items.length);
   await Promise.all(Array.from({ length: workers }, () => worker()));
   return results;
+}
+
+export type StoredBulkAudit = {
+  key: string;
+  action: string;
+  resourceId: string;
+  phase: "bulk" | "model" | "pricing";
+  status: "pending" | "succeeded" | "failed";
+  modelId?: string;
+  index?: number;
+  bulk?: BulkRunResult;
+};
+
+export interface BulkAuditStore {
+  claim(record: StoredBulkAudit): Promise<"claimed" | "duplicate">;
+  read(key: string): Promise<StoredBulkAudit | null>;
+  complete(key: string, bulk: BulkRunResult): Promise<boolean>;
+}
+
+export async function runIdempotentBulk(args: {
+  bulkKey: string;
+  action: BulkActionName;
+  ids: string[];
+  drafts?: RecoveryModel[];
+  dryRun?: boolean;
+  repo: CatalogRecoveryRepo;
+  audits: BulkAuditStore;
+}): Promise<
+  | { ok: true; result: BulkRunResult; replayed: boolean }
+  | { ok: false; error: "too_many_models" | "idempotency_in_progress" | "bulk_audit_failed" }
+> {
+  if (args.ids.length > BULK_MAX_ITEMS) return { ok: false, error: "too_many_models" };
+
+  if (args.bulkKey) {
+    const existing = await args.audits.read(args.bulkKey);
+    if (existing?.status === "succeeded" && existing.bulk) {
+      return { ok: true, result: existing.bulk, replayed: true };
+    }
+    const claim = await args.audits.claim({
+      key: args.bulkKey,
+      action: args.action === "import" ? "models.bulk_import" : "models.bulk_action",
+      resourceId: "bulk",
+      phase: "bulk",
+      status: "pending",
+    });
+    if (claim === "duplicate") {
+      const again = await args.audits.read(args.bulkKey);
+      if (again?.status === "succeeded" && again.bulk) {
+        return { ok: true, result: again.bulk, replayed: true };
+      }
+      return { ok: false, error: "idempotency_in_progress" };
+    }
+  }
+
+  const outcome = await runBulkAction({
+    action: args.action,
+    ids: args.ids,
+    drafts: args.drafts,
+    dryRun: args.dryRun,
+    repo: args.repo,
+  });
+  if ("error" in outcome) return { ok: false, error: outcome.error };
+
+  if (args.bulkKey) {
+    const saved = await args.audits.complete(args.bulkKey, outcome);
+    if (!saved) return { ok: false, error: "bulk_audit_failed" };
+  }
+  return { ok: true, result: outcome, replayed: false };
 }
 
 export function redactSecret(value: string, secret: string | undefined): string {

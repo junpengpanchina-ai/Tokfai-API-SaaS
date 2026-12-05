@@ -232,6 +232,12 @@ function adminModelErrorMessage(code: string): string {
       return "Choose at least one model.";
     case "too_many_models":
       return "At most 100 models can be processed at once.";
+    case "missing_snapshot":
+      return "No recovery snapshot is available for this model.";
+    case "idempotency_in_progress":
+      return "This bulk request is already in progress.";
+    case "bulk_audit_failed":
+      return "The bulk result could not be saved. Retry after the audit write succeeds.";
     case "unsupported_provider":
       return "Unsupported upstream provider.";
     case "upstream_not_configured":

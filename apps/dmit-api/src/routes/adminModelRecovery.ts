@@ -1,15 +1,22 @@
 import { env } from "../env.js";
-import { recordAdminAuditLog } from "../lib/adminAuditLog.js";
+import {
+  completeAdminAuditLog,
+  recordAdminAuditLog,
+} from "../lib/adminAuditLog.js";
 import { supabase } from "../supabase.js";
 import {
   classifyUpstreamModels,
+  deriveBulkAuditKey,
   fetchUpstreamModelList,
-  runBulkAction,
+  runIdempotentBulk,
   type BulkActionName,
+  type BulkAuditStore,
   type BulkRunResult,
+  type BulkWriteMeta,
   type CatalogRecoveryRepo,
   type RecoveryModel,
   type RecoveryModelType,
+  type StoredBulkAudit,
 } from "../catalog/modelCatalogRecovery.js";
 import type { AdminModelWriteContext } from "./adminModels.js";
 import {
@@ -46,10 +53,40 @@ function toRecoveryModel(
     enabled: row.enabled === true,
     visible: row.visible === true,
     pricing_enabled: row.pricing_enabled === true,
+    pricing_visible: row.pricing_visible === true,
     input_credits_per_million_tokens: row.input_credits_per_million_tokens ?? 0,
     output_credits_per_million_tokens: row.output_credits_per_million_tokens ?? 0,
     image_credits_per_generation: row.image_credits_per_generation ?? 0,
     snapshot,
+  };
+}
+
+function childWriteContext(
+  ctx: AdminModelWriteContext,
+  meta: BulkWriteMeta | undefined,
+  modelId: string
+): AdminModelWriteContext {
+  if (!meta) return { ...ctx, idempotencyKey: "", auditKeys: undefined };
+  const bulkKey = ctx.idempotencyKey || `unkeyed-${meta.action}`;
+  return {
+    ...ctx,
+    idempotencyKey: "",
+    auditKeys: {
+      model: deriveBulkAuditKey({
+        bulkKey,
+        action: meta.action,
+        modelId,
+        index: meta.index,
+        phase: "model",
+      }),
+      pricing: deriveBulkAuditKey({
+        bulkKey,
+        action: meta.action,
+        modelId,
+        index: meta.index,
+        phase: "pricing",
+      }),
+    },
   };
 }
 
@@ -60,7 +97,7 @@ export function recoveryRepo(ctx: AdminModelWriteContext): CatalogRecoveryRepo {
       if (!row) return null;
       return toRecoveryModel(row, await loadModelFlagSnapshot(id));
     },
-    async insertImported(model) {
+    async insertImported(model, meta) {
       const result = await createAdminModel(
         {
           id: model.id,
@@ -70,25 +107,80 @@ export function recoveryRepo(ctx: AdminModelWriteContext): CatalogRecoveryRepo {
           enabled: false,
           visible: false,
           pricing_enabled: false,
+          pricing_visible: false,
           input_credits_per_million_tokens: 0,
           output_credits_per_million_tokens: 0,
           image_credits_per_generation: 0,
         },
-        ctx
+        childWriteContext(ctx, meta, model.id)
       );
       if (!result.ok) throw new Error(result.error);
     },
-    async save(model) {
+    async save(model, meta) {
       const result = await updateAdminModel(
         model.id,
         {
           enabled: model.enabled,
           visible: model.visible,
           pricing_enabled: model.pricing_enabled,
+          pricing_visible: model.pricing_visible,
+          recovery_action: meta?.action,
         },
-        ctx
+        childWriteContext(ctx, meta, model.id)
       );
       if (!result.ok) throw new Error(result.error);
+    },
+  };
+}
+
+function supabaseAuditStore(ctx: AdminModelWriteContext): BulkAuditStore {
+  return {
+    async claim(record: StoredBulkAudit) {
+      const written = await recordAdminAuditLog({
+        actorUserId: ctx.adminUser.userId,
+        actorEmail: ctx.adminUser.email,
+        action: record.action,
+        resourceType: "models",
+        resourceId: record.resourceId,
+        requestPayload: { phase: record.phase, model_id: record.modelId ?? null },
+        status: record.status,
+        resultPayload: record.bulk ? { bulk: record.bulk } : { phase: record.phase },
+        ipAddress: ctx.ipAddress,
+        userAgent: ctx.userAgent,
+        idempotencyKey: record.key,
+      });
+      if (written.ok) return "claimed";
+      if (written.duplicate) return "duplicate";
+      throw new Error("bulk_audit_failed");
+    },
+    async read(key: string) {
+      const { data, error } = await supabase()
+        .from("admin_audit_logs")
+        .select("status, action, resource_id, result_payload")
+        .eq("actor_user_id", ctx.adminUser.userId)
+        .eq("idempotency_key", key)
+        .maybeSingle();
+      if (error || !data) return null;
+      const payload = data.result_payload as { bulk?: BulkRunResult } | null;
+      const status = data.status;
+      if (status !== "pending" && status !== "succeeded" && status !== "failed") {
+        return null;
+      }
+      return {
+        key,
+        action: String(data.action),
+        resourceId: String(data.resource_id),
+        phase: "bulk",
+        status,
+        bulk: payload?.bulk,
+      };
+    },
+    async complete(key: string, bulk: BulkRunResult) {
+      return completeAdminAuditLog({
+        actorUserId: ctx.adminUser.userId,
+        idempotencyKey: key,
+        resultPayload: { bulk },
+      });
     },
   };
 }
@@ -134,22 +226,6 @@ export async function previewUpstreamCatalog(provider: string): Promise<
   return { ok: true, provider, counts, items };
 }
 
-async function readIdempotentResult(
-  actorUserId: string,
-  idempotencyKey: string
-): Promise<BulkRunResult | null> {
-  const { data, error } = await supabase()
-    .from("admin_audit_logs")
-    .select("result_payload")
-    .eq("actor_user_id", actorUserId)
-    .eq("idempotency_key", idempotencyKey)
-    .eq("status", "succeeded")
-    .maybeSingle();
-  if (error || !data?.result_payload) return null;
-  const payload = data.result_payload as { bulk?: BulkRunResult };
-  return payload.bulk ?? null;
-}
-
 export async function runAdminModelBulk(args: {
   action: string;
   ids: string[];
@@ -159,7 +235,7 @@ export async function runAdminModelBulk(args: {
   ctx: AdminModelWriteContext;
 }): Promise<
   | { ok: true; result: BulkRunResult; replayed: boolean }
-  | { ok: false; status: 400; error: string }
+  | { ok: false; status: 400 | 409 | 500; error: string }
 > {
   if (!BULK_ACTIONS.has(args.action as BulkActionName)) {
     return { ok: false, status: 400, error: "invalid_bulk_action" };
@@ -169,11 +245,6 @@ export async function runAdminModelBulk(args: {
     return { ok: false, status: 400, error: "empty_bulk" };
   }
 
-  const existing = args.idempotencyKey
-    ? await readIdempotentResult(args.ctx.adminUser.userId, args.idempotencyKey)
-    : null;
-  if (existing) return { ok: true, result: existing, replayed: true };
-
   const drafts: RecoveryModel[] = (args.models ?? []).map((row) => ({
     id: String(row.id ?? ""),
     display_name: typeof row.display_name === "string" ? row.display_name : String(row.id ?? ""),
@@ -182,40 +253,34 @@ export async function runAdminModelBulk(args: {
     enabled: false,
     visible: false,
     pricing_enabled: false,
+    pricing_visible: false,
     input_credits_per_million_tokens: 0,
     output_credits_per_million_tokens: 0,
     image_credits_per_generation: 0,
     snapshot: null,
   }));
 
-  const outcome = await runBulkAction({
-    action,
-    ids: args.ids,
-    drafts,
-    dryRun: args.dryRun,
-    repo: recoveryRepo(args.ctx),
-  });
-  if ("error" in outcome) {
-    return { ok: false, status: 400, error: outcome.error };
+  let outcome: Awaited<ReturnType<typeof runIdempotentBulk>>;
+  try {
+    outcome = await runIdempotentBulk({
+      bulkKey: args.idempotencyKey,
+      action,
+      ids: args.ids,
+      drafts,
+      dryRun: args.dryRun,
+      repo: recoveryRepo(args.ctx),
+      audits: supabaseAuditStore(args.ctx),
+    });
+  } catch {
+    return { ok: false, status: 500, error: "bulk_audit_failed" };
+  }
+  if (!outcome.ok) {
+    return {
+      ok: false,
+      status: outcome.error === "idempotency_in_progress" ? 409 : outcome.error === "bulk_audit_failed" ? 500 : 400,
+      error: outcome.error,
+    };
   }
 
-  await recordAdminAuditLog({
-    actorUserId: args.ctx.adminUser.userId,
-    actorEmail: args.ctx.adminUser.email,
-    action: action === "import" ? "models.bulk_import" : "models.bulk_action",
-    resourceType: "models",
-    resourceId: "bulk",
-    requestPayload: {
-      action,
-      dry_run: args.dryRun,
-      count: args.ids.length,
-    },
-    status: "succeeded",
-    resultPayload: { bulk: outcome },
-    ipAddress: args.ctx.ipAddress,
-    userAgent: args.ctx.userAgent,
-    idempotencyKey: args.idempotencyKey,
-  });
-
-  return { ok: true, result: outcome, replayed: false };
+  return { ok: true, result: outcome.result, replayed: outcome.replayed };
 }

@@ -1,10 +1,12 @@
 import { z } from "zod";
 
 import {
-  clampLimit,
-  clampPage,
+  adminModelQueryRange,
   publicationBlockReason,
   sanitizeSearch,
+  deriveBulkAuditKey,
+  selectRecoverySnapshot,
+  shouldStoreRecoverySnapshot,
   type FlagSnapshot,
 } from "../catalog/modelCatalogRecovery.js";
 import { ApiError } from "../errors.js";
@@ -112,6 +114,8 @@ export type AdminModelWriteContext = {
   ipAddress: string | null;
   userAgent: string | null;
   idempotencyKey: string;
+  /** Child audits. When set, the request key is not reused. */
+  auditKeys?: { model: string; pricing: string };
 };
 
 const ADMIN_MODEL_RESOURCE_TYPE = "models";
@@ -205,7 +209,11 @@ async function auditAdminModelWrite(
     }),
     ipAddress: ctx.ipAddress,
     userAgent: ctx.userAgent,
-    idempotencyKey: ctx.idempotencyKey || undefined,
+    idempotencyKey: ctx.auditKeys
+      ? ctx.auditKeys[
+          args.resourceType === ADMIN_PRICING_RESOURCE_TYPE ? "pricing" : "model"
+        ]
+      : ctx.idempotencyKey || undefined,
   });
 }
 
@@ -485,8 +493,9 @@ export async function listAdminModelsPage(query: {
   provider?: string;
   status?: string;
 }): Promise<AdminModelListPage> {
-  const limit = clampLimit(query.limit);
-  const page = clampPage(query.page);
+  const range = adminModelQueryRange(query.page, query.limit);
+  const limit = range.limit;
+  const page = range.page;
   let request = supabase()
     .from("models")
     .select(MODEL_LIST_SELECT, { count: "exact" });
@@ -514,11 +523,10 @@ export async function listAdminModelsPage(query: {
     );
   }
 
-  const from = (page - 1) * limit;
   const { data, error, count } = await request
     .order("sort_order", { ascending: true })
     .order("id", { ascending: true })
-    .range(from, from + limit - 1);
+    .range(range.from, range.to);
 
   if (error) {
     throw ApiError.internal(
@@ -544,25 +552,27 @@ export async function loadModelFlagSnapshot(
 ): Promise<FlagSnapshot | null> {
   const { data, error } = await supabase()
     .from("admin_audit_logs")
-    .select("result_payload")
+    .select("action, result_payload")
     .eq("resource_type", ADMIN_MODEL_RESOURCE_TYPE)
     .eq("resource_id", id)
+    .in("action", [
+      "models.unlist",
+      "models.disable",
+      "models.archive",
+      "models.restore",
+    ])
     .order("created_at", { ascending: false })
     .limit(20);
 
   if (error || !data) return null;
-  for (const row of data as Array<{ result_payload?: { previous?: FlagSnapshot } }>) {
-    const previous = row.result_payload?.previous;
-    if (
-      previous &&
-      typeof previous.enabled === "boolean" &&
-      typeof previous.visible === "boolean" &&
-      typeof previous.pricing_enabled === "boolean"
-    ) {
-      return previous;
-    }
-  }
-  return null;
+  return selectRecoverySnapshot(
+    (data as Array<{ action?: string; result_payload?: { previous?: FlagSnapshot } }>).map(
+      (row) => ({
+        action: row.action ?? "",
+        previous: row.result_payload?.previous ?? null,
+      })
+    )
+  );
 }
 
 function flagSnapshot(model: AdminModelListItem): FlagSnapshot {
@@ -570,6 +580,7 @@ function flagSnapshot(model: AdminModelListItem): FlagSnapshot {
     enabled: model.enabled === true,
     visible: model.visible === true,
     pricing_enabled: model.pricing_enabled === true,
+    pricing_visible: model.pricing_visible === true,
   };
 }
 
@@ -1015,6 +1026,32 @@ async function applyModelPatch(
   pricingRaw: Record<string, unknown>
 ): Promise<void> {
   const now = new Date().toISOString();
+  let rollback: {
+    enabled: boolean | null;
+    visible: boolean | null;
+    display_name: string | null;
+    provider: string | null;
+    model_type: string | null;
+    sort_order: number | null;
+  } | null = null;
+  if (Object.keys(model).length > 0 && Object.keys(pricingRaw).length > 0) {
+    const prior = await supabase()
+      .from("models")
+      .select("enabled, visible, display_name, provider, model_type, sort_order")
+      .eq("id", id)
+      .maybeSingle();
+    if (!prior.error && prior.data) {
+      rollback = {
+        enabled: prior.data.enabled ?? null,
+        visible: prior.data.visible ?? null,
+        display_name: prior.data.display_name ?? null,
+        provider: prior.data.provider ?? null,
+        model_type: prior.data.model_type ?? null,
+        sort_order:
+          typeof prior.data.sort_order === "number" ? prior.data.sort_order : null,
+      };
+    }
+  }
 
   if (Object.keys(model).length > 0) {
     const { error: modelError } = await supabase()
@@ -1051,6 +1088,20 @@ async function applyModelPatch(
       );
 
     if (pricingError) {
+      if (rollback) {
+        await supabase()
+          .from("models")
+          .update({
+            enabled: rollback.enabled,
+            visible: rollback.visible,
+            display_name: rollback.display_name,
+            provider: rollback.provider,
+            model_type: rollback.model_type,
+            sort_order: rollback.sort_order,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", id);
+      }
       throw ApiError.internal(
         `Failed to upsert model pricing: ${pricingError.message}`,
         "admin_model_pricing_upsert_failed"
@@ -1242,10 +1293,14 @@ export async function updateAdminModel(
   body: Record<string, unknown>,
   ctx: AdminModelWriteContext
 ): Promise<
-  | { ok: true; model: AdminModelListItem; action: "models.update" | "models.restore" }
+  | { ok: true; model: AdminModelListItem; action: string }
   | { ok: false; status: 400 | 404; error: string; detail?: unknown }
 > {
-  const parsed = partitionPatchBody(body);
+  const recoveryAction =
+    typeof body.recovery_action === "string" ? body.recovery_action : "";
+  const patchBody = { ...body };
+  delete patchBody.recovery_action;
+  const parsed = partitionPatchBody(patchBody);
   const auditAction = resolveModelAuditAction(body, parsed.ok ? parsed.model : {});
 
   if (!parsed.ok) {
@@ -1278,7 +1333,21 @@ export async function updateAdminModel(
     return { ok: false, status: 404, error: "model_not_found" };
   }
 
-  const action = resolveModelAuditAction(body, parsed.model);
+  const snapshotAction =
+    recoveryAction === "unlist"
+      ? "models.unlist"
+      : recoveryAction === "disable"
+        ? "models.disable"
+        : recoveryAction === "archive"
+          ? "models.archive"
+          : null;
+  const action =
+    snapshotAction ??
+    (recoveryAction === "restore"
+      ? "models.restore"
+      : recoveryAction === "publish"
+        ? "models.publish"
+        : resolveModelAuditAction(patchBody, parsed.model));
   const changedFields = collectChangedFieldNames(parsed.model, parsed.pricing);
   const pricingChanged = Object.keys(parsed.pricingRaw).length > 0;
   const nextEnabled =
@@ -1358,7 +1427,10 @@ export async function updateAdminModel(
       modelId: id,
       modelStatus: model.status,
       changedFields: Object.keys(parsed.model),
-      extra: { previous: flagSnapshot(existing) },
+      extra:
+        snapshotAction && shouldStoreRecoverySnapshot(snapshotAction)
+          ? { previous: flagSnapshot(existing) }
+          : undefined,
     });
   }
 
@@ -1443,7 +1515,7 @@ export async function archiveAdminModel(
   await applyModelPatch(
     id,
     { enabled: false, visible: false },
-    {}
+    { pricing_enabled: false, pricing_visible: false }
   );
 
   const model = await getAdminModelById(id);
@@ -1462,7 +1534,7 @@ export async function archiveAdminModel(
   }
 
   await auditAdminModelWrite(ctx, {
-    action: archiveAction,
+    action: "models.archive",
     resourceId: id,
     requestPayload: { soft_delete: true },
     status: "succeeded",
@@ -1475,6 +1547,30 @@ export async function archiveAdminModel(
       previous: flagSnapshot(existing),
     },
   });
+  if (archiveAction === "models.delete_attempt") {
+    await auditAdminModelWrite({
+      ...ctx,
+      auditKeys: undefined,
+      idempotencyKey: ctx.idempotencyKey
+        ? deriveBulkAuditKey({
+            bulkKey: ctx.idempotencyKey,
+            action: "archive",
+            modelId: id,
+            index: 0,
+            phase: "delete_attempt",
+          })
+        : "",
+    }, {
+      action: archiveAction,
+      resourceId: id,
+      requestPayload: { soft_delete: true, noted: true },
+      status: "succeeded",
+      modelId: id,
+      modelStatus: model.status,
+      changedFields,
+      extra: { usage_log_count: usageLogCount, archived: true },
+    });
+  }
 
   return { ok: true, model, usage_log_count: usageLogCount };
 }
@@ -1487,14 +1583,24 @@ export async function restoreAdminModel(
   | { ok: false; status: 400 | 404; error: string }
 > {
   const previous = await loadModelFlagSnapshot(id);
-  const requestPayload: Record<string, unknown> = previous
-    ? {
-        enabled: previous.enabled,
-        visible: previous.visible,
-        pricing_enabled: previous.pricing_enabled,
-        action: "restore",
-      }
-    : { enabled: true, visible: true, action: "restore" };
+  if (!previous) {
+    await auditAdminModelWrite(ctx, {
+      action: "models.restore",
+      resourceId: id,
+      requestPayload: { action: "restore" },
+      status: "failed",
+      modelId: id,
+      error: "missing_snapshot",
+    });
+    return { ok: false, status: 400, error: "missing_snapshot" };
+  }
+  const requestPayload: Record<string, unknown> = {
+    enabled: previous.enabled,
+    visible: previous.visible,
+    pricing_enabled: previous.pricing_enabled,
+    pricing_visible: previous.pricing_visible,
+    recovery_action: "restore",
+  };
   const result = await updateAdminModel(id, requestPayload, ctx);
 
   if (!result.ok) {
