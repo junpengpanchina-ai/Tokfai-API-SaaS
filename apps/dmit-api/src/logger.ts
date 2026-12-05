@@ -98,6 +98,9 @@ const ALLOWED_FIELD_KEYS = new Set([
   "fallback_used",
   "failure_category",
   "task_id",
+  "upstream_task_id",
+  "upstreamTaskId",
+  "needs_reconcile",
   "provider",
   // P970 Cursor / OpenAI tool call compatibility
   "attemptedModel",

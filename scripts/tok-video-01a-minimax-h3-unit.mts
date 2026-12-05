@@ -57,7 +57,7 @@ const { buildApp } = await import("../apps/dmit-api/src/app.ts");
 const { createVideoGrsaiAdapter } = await import(
   "../apps/dmit-api/src/videos/videoGrsaiAdapter.ts"
 );
-const { CATALOG_SEED_ENTRIES } = await import(
+const { CATALOG_SEED_ENTRIES, catalogInsertFlags } = await import(
   "../apps/dmit-api/src/catalog/seedModels.ts"
 );
 const { isMinimaxH3VideoEnabled } = await import(
@@ -278,6 +278,7 @@ function makeMemoryBilling() {
         status?: "failed" | "timeout";
         errorCode?: string | null;
         errorMessage?: string | null;
+        requireUnsubmitted?: boolean;
       }) {
         releaseCalls += 1;
         const task = getTask(args.userId, args.requestId);
@@ -286,6 +287,15 @@ function makeMemoryBilling() {
         }
         if (task.user_id !== args.userId) {
           throw ApiError.notFound("Video generation not found.", "not_found");
+        }
+        if (args.requireUnsubmitted) {
+          const stillUnsubmitted =
+            task.status === "queued" &&
+            !task.submission_started_at &&
+            !task.upstream_task_id;
+          if (!stillUnsubmitted) {
+            return { task, idempotentReplay: true };
+          }
         }
         if (task.billing_status === "released") {
           return { task, idempotentReplay: true };
@@ -487,11 +497,18 @@ assert(
   "video_model_not_for_chat code exported"
 );
 
-assert(
-  CATALOG_SEED_ENTRIES.find((e) => e.id === "minimax-h3")?.billing_type ===
-    "video",
-  "seedModels minimax-h3 billing_type is video"
-);
+{
+  const seed = CATALOG_SEED_ENTRIES.find((e) => e.id === "minimax-h3");
+  const flags = seed ? catalogInsertFlags(seed) : null;
+  assert(
+    seed?.billing_type === "video" &&
+      flags?.enabled === false &&
+      flags?.visible === false &&
+      flags?.pricing_enabled === false &&
+      flags?.pricing_visible === false,
+    "seedModels minimax-h3 billing_type is video and catalog insert stays unpublished"
+  );
+}
 
 // --- 01A closed-loop regressions ---------------------------------------------
 
@@ -555,8 +572,10 @@ assert(
 {
   // 01B: submit failure after entering submitting → no refund, needs_reconcile.
   const mem = makeMemoryBilling();
+  let submitAttempts = 0;
   mem.deps.adapter = {
     async submitTextToVideo() {
+      submitAttempts += 1;
       throw new ApiError({
         status: 502,
         message: "upstream down",
@@ -591,6 +610,22 @@ assert(
       task.needs_reconcile === true &&
       task.status === "submitting",
     "4. upstream submit failure keeps reserved + needs_reconcile (no refund)"
+  );
+
+  const replay = await createVideoTask({
+    input: { ...baseInput, prompt: "fail", duration: 2 },
+    requestId: "req_up_fail",
+    userId: "user-a",
+    apiKeyId: "key-a",
+  });
+  assert(
+    replay.idempotentReplay &&
+      !replay.upstreamCalled &&
+      replay.response.status === "pending_reconciliation" &&
+      submitAttempts === 1 &&
+      mem.stats().releaseCalls === 0 &&
+      mem.balances.get("user-a") === before - 1250 * 2,
+    "4b. submit-failure retry returns pending_reconciliation and does not resubmit"
   );
   __videoServiceTestSetDeps(null);
 }
@@ -1009,18 +1044,6 @@ assert(
     completed_at: null,
   });
 
-  const got = await getVideoTaskForUser({
-    requestId: "req_submitting",
-    userId: "user-a",
-  });
-  assert(
-    got.status === "pending_reconciliation" &&
-      got.needs_reconcile === true &&
-      got.billing_status === "reserved" &&
-      mem.stats().releaseCalls === 0,
-    "01B-8a. submitting w/o upstream → pending_reconciliation, no refund"
-  );
-
   const replay = await createVideoTask({
     input: { ...baseInput, duration: 1 },
     requestId: "req_submitting",
@@ -1030,9 +1053,25 @@ assert(
   assert(
     replay.idempotentReplay &&
       !replay.upstreamCalled &&
+      replay.response.status === "pending_reconciliation" &&
+      replay.response.needs_reconcile === true &&
+      replay.response.billing_status === "reserved" &&
       submits === 0 &&
       mem.stats().releaseCalls === 0,
-    "01B-8b. submitting w/o upstream → no resubmit on retry"
+    "01B-8b. submitting w/o upstream → pending_reconciliation, no resubmit, no refund"
+  );
+
+  const got = await getVideoTaskForUser({
+    requestId: "req_submitting",
+    userId: "user-a",
+  });
+  assert(
+    got.status === "pending_reconciliation" &&
+      got.needs_reconcile === true &&
+      got.billing_status === "reserved" &&
+      mem.stats().releaseCalls === 0 &&
+      submits === 0,
+    "01B-8a. submitting w/o upstream GET stays pending_reconciliation"
   );
   __videoServiceTestSetDeps(null);
 }
@@ -1062,8 +1101,9 @@ assert(
       mem.stats().releaseCalls === 0 &&
       task.upstream_task_id === null &&
       task.needs_reconcile === true &&
+      String(task.error_message ?? "").includes("up_1") &&
       mem.balances.get("user-a") === before - 1250,
-    "01B-9a. persist upstream id failure → no refund"
+    "01B-9a. persist upstream id failure → no refund, id kept for reconcile"
   );
 
   const replay = await createVideoTask({
@@ -1075,7 +1115,9 @@ assert(
   assert(
     replay.idempotentReplay &&
       !replay.upstreamCalled &&
-      mem.stats().upstreamSubmitCalls === 1,
+      replay.response.status === "pending_reconciliation" &&
+      mem.stats().upstreamSubmitCalls === 1 &&
+      mem.stats().releaseCalls === 0,
     "01B-9b. persist failure → no second upstream submit"
   );
   __videoServiceTestSetDeps(null);
@@ -1174,6 +1216,157 @@ assert(
   );
 }
 
+{
+  // Field anomaly: upstream says succeeded but omits the result URL.
+  // Must not be classified as a terminal failure (that would refund).
+  const prevBase = process.env.VIDEO_GRSAI_API_BASE;
+  const prevKey = process.env.VIDEO_GRSAI_API_KEY;
+  process.env.VIDEO_GRSAI_API_BASE = "https://video-upstream.test";
+  process.env.VIDEO_GRSAI_API_KEY = "test-video-key";
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: unknown) => {
+    const href = String(url);
+    if (href.includes("/result")) {
+      return new Response(JSON.stringify({ status: "succeeded", id: "up_bad" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ error: "unexpected" }), { status: 500 });
+  }) as typeof fetch;
+
+  let invalid = false;
+  try {
+    const adapter = createVideoGrsaiAdapter();
+    await adapter.pollResult({
+      upstreamTaskId: "up_bad",
+      requestId: "req_bad_payload",
+    });
+  } catch (e) {
+    invalid =
+      e instanceof ApiError && e.code === "video_upstream_invalid_response";
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevBase === undefined) delete process.env.VIDEO_GRSAI_API_BASE;
+    else process.env.VIDEO_GRSAI_API_BASE = prevBase;
+    if (prevKey === undefined) delete process.env.VIDEO_GRSAI_API_KEY;
+    else process.env.VIDEO_GRSAI_API_KEY = prevKey;
+  }
+  assert(
+    invalid,
+    "01B-6b. succeeded without result URL is a field anomaly, not terminal failure"
+  );
+}
+
+{
+  // Service: field anomaly during poll does not refund.
+  const mem = makeMemoryBilling();
+  mem.deps.adapter = {
+    async submitTextToVideo() {
+      return {
+        upstreamTaskId: "up_anomaly",
+        upstreamStatus: "processing",
+        raw: {},
+      };
+    },
+    async pollResult() {
+      throw new ApiError({
+        status: 502,
+        message: "Video upstream succeeded without a result URL.",
+        code: "video_upstream_invalid_response",
+        type: "upstream_error",
+      });
+    },
+  };
+  __videoServiceTestSetDeps(mem.deps);
+  await createVideoTask({
+    input: { ...baseInput, duration: 1 },
+    requestId: "req_field_anomaly",
+    userId: "user-a",
+    apiKeyId: "key-a",
+  });
+  const bal = mem.balances.get("user-a");
+  const got = await getVideoTaskForUser({
+    requestId: "req_field_anomaly",
+    userId: "user-a",
+  });
+  assert(
+    got.billing_status === "reserved" &&
+      got.needs_reconcile === true &&
+      mem.stats().releaseCalls === 0 &&
+      mem.balances.get("user-a") === bal,
+    "01B-6c. poll field anomaly → no refund, needs_reconcile"
+  );
+  __videoServiceTestSetDeps(null);
+}
+
+{
+  // Stale queued release loses the race to a concurrent submit.
+  const mem = makeMemoryBilling();
+  const now = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+  mem.balances.set("user-a", 100_000 - 1250);
+  mem.tasks.set(taskKey("user-a", "req_race_submit"), {
+    id: "uuid_race",
+    request_id: "req_race_submit",
+    user_id: "user-a",
+    api_key_id: "key-a",
+    tenant_id: null,
+    provider: "video_grsai",
+    model: "minimax-h3",
+    upstream_task_id: null,
+    status: "queued",
+    prompt: "race",
+    resolution: "480p",
+    duration: 1,
+    reserved_credits: 1250,
+    final_credits: 0,
+    refunded_credits: 0,
+    billing_status: "reserved",
+    result_url: null,
+    upstream_status: null,
+    upstream_usage: null,
+    needs_reconcile: false,
+    reconcile_delta: null,
+    error_code: null,
+    error_message: null,
+    submission_started_at: null,
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  });
+  const originalRelease = mem.deps.release;
+  mem.deps.release = async (args) => {
+    const task = mem.getTask(args.userId, args.requestId);
+    if (task && args.requireUnsubmitted) {
+      task.status = "submitting";
+      task.submission_started_at = new Date().toISOString();
+    }
+    return originalRelease(args);
+  };
+  __videoServiceTestSetDeps({
+    ...mem.deps,
+    adapter: {
+      async submitTextToVideo() {
+        throw new Error("must not submit while releasing a raced task");
+      },
+      async pollResult() {
+        throw new Error("must not poll");
+      },
+    },
+  });
+  const got = await getVideoTaskForUser({
+    requestId: "req_race_submit",
+    userId: "user-a",
+  });
+  assert(
+    got.billing_status === "reserved" &&
+      got.status === "pending_reconciliation" &&
+      mem.balances.get("user-a") === 100_000 - 1250,
+    "01B-7b. stale release does not refund once submit has started"
+  );
+  __videoServiceTestSetDeps(null);
+}
+
 // --- Route mount + chat isolation static checks -------------------------------
 
 {
@@ -1201,10 +1394,15 @@ assert(
   assert(
     migration.includes("unique (user_id, request_id)") &&
       migration.includes("video_reserve:' || p_user_id") &&
+      migration.includes("video_release:' || p_user_id") &&
+      migration.includes("p_require_unsubmitted") &&
+      migration.includes("submission_started_at is not null") &&
+      migration.includes("type = 'refund' and reference_id = v_reference_id") &&
       migration.includes("p_user_id") &&
       migration.includes("'submitting'") &&
       /enabled\s*=\s*false/.test(migration) &&
-      /visible\s*=\s*false/.test(migration),
+      /visible\s*=\s*false/.test(migration) &&
+      !migration.includes("unique (request_id)"),
     "01B migration: tenant unique, ledger refs, submitting, model gated off"
   );
 }

@@ -190,12 +190,8 @@ async function saveUpstreamTaskIdWithRetry(args: {
     task_id: task.id,
     upstream_task_id: upstreamTaskId,
     attempts: UPSTREAM_ID_SAVE_ATTEMPTS,
-    error:
-      lastErr instanceof Error
-        ? lastErr.message
-        : lastErr instanceof ApiError
-          ? lastErr.message
-          : "unknown",
+    code: "video_upstream_id_persist_failed",
+    error_code: "video_upstream_id_persist_failed",
   });
 
   try {
@@ -205,7 +201,7 @@ async function saveUpstreamTaskIdWithRetry(args: {
       requestId: task.request_id,
       errorCode: "video_upstream_id_persist_failed",
       errorMessage:
-        "Upstream accepted the job but saving upstream_task_id failed. Manual reconcile required.",
+        `Upstream accepted upstream_task_id=${upstreamTaskId} but saving it failed. Manual reconcile required.`,
     });
   } catch (markErr) {
     log.error("video_upstream_id_persist_reconcile_mark_failed_p0", {
@@ -213,7 +209,8 @@ async function saveUpstreamTaskIdWithRetry(args: {
       request_id: task.request_id,
       user_id: task.user_id,
       upstream_task_id: upstreamTaskId,
-      error: markErr instanceof Error ? markErr.message : "unknown",
+      code: "video_upstream_id_persist_failed",
+      error_code: "video_needs_reconcile_mark_failed",
     });
   }
 
@@ -368,10 +365,30 @@ export async function createVideoTask(args: {
     const task = reservedResult.task;
 
     // Same request_id retry must never create another upstream video once
-    // submission has started or an upstream id exists.
-    if (task.upstream_task_id || isAmbiguousSubmitting(task)) {
+    // an upstream id exists.
+    if (task.upstream_task_id) {
       return {
         response: buildPublicVideoTaskResponse(task),
+        idempotentReplay: true,
+        upstreamCalled: false,
+      };
+    }
+
+    // submitting (or submission started) without an upstream id is ambiguous.
+    // Do not refund and do not submit again. Surface pending_reconciliation.
+    if (isAmbiguousSubmitting(task)) {
+      const reconciled = task.needs_reconcile
+        ? task
+        : await deps.markNeedsReconcile({
+            taskId: task.id,
+            userId: task.user_id,
+            requestId: task.request_id,
+            errorCode: "pending_reconciliation",
+            errorMessage:
+              "Video submission state is ambiguous; credits remain reserved pending reconciliation.",
+          });
+      return {
+        response: buildPublicVideoTaskResponse(reconciled),
         idempotentReplay: true,
         upstreamCalled: false,
       };
@@ -385,7 +402,35 @@ export async function createVideoTask(args: {
         status: "timeout",
         errorCode: "video_task_timeout",
         errorMessage: "Video generation timed out before upstream submit.",
+        requireUnsubmitted: true,
       });
+      // Concurrent submit won the row lock — do not treat that as a refund.
+      if (released.task.billing_status !== "released") {
+        if (released.task.upstream_task_id) {
+          return {
+            response: buildPublicVideoTaskResponse(released.task),
+            idempotentReplay: true,
+            upstreamCalled: false,
+          };
+        }
+        if (isAmbiguousSubmitting(released.task)) {
+          const reconciled = released.task.needs_reconcile
+            ? released.task
+            : await deps.markNeedsReconcile({
+                taskId: released.task.id,
+                userId: released.task.user_id,
+                requestId: released.task.request_id,
+                errorCode: "pending_reconciliation",
+                errorMessage:
+                  "Video submission state is ambiguous; credits remain reserved pending reconciliation.",
+              });
+          return {
+            response: buildPublicVideoTaskResponse(reconciled),
+            idempotentReplay: true,
+            upstreamCalled: false,
+          };
+        }
+      }
       return {
         response: buildPublicVideoTaskResponse(released.task),
         idempotentReplay: true,
@@ -477,7 +522,14 @@ async function applyUpstreamPoll(
         status: "timeout",
         errorCode: "video_task_timeout",
         errorMessage: "Video generation timed out before upstream submit.",
+        requireUnsubmitted: true,
       });
+      if (
+        released.task.billing_status !== "released" &&
+        !neverEnteredSubmitting(released.task)
+      ) {
+        return applyUpstreamPoll(released.task);
+      }
       return released.task;
     }
     return task;
@@ -498,13 +550,14 @@ async function applyUpstreamPoll(
         ? err.publicMessage ?? err.message
         : "Video upstream poll failed.";
 
-    log.warn("video_poll_network_or_http_error", {
+    log.warn("video_poll_unresolved", {
       request_id: task.request_id,
       user_id: task.user_id,
       task_id: task.id,
       upstream_task_id: task.upstream_task_id,
       code,
       needs_reconcile: true,
+      billing_status: "reserved",
       observe_timeout_exceeded: isPastObserveTimeout(task),
     });
 

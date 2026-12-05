@@ -141,6 +141,11 @@ export async function releaseVideoCredits(args: {
   status?: Extract<VideoTaskStatus, "failed" | "timeout">;
   errorCode?: string | null;
   errorMessage?: string | null;
+  /**
+   * Stale-queued recovery only. The RPC re-checks under a row lock and
+   * refuses to refund once submit has started.
+   */
+  requireUnsubmitted?: boolean;
 }): Promise<{ task: VideoGenerationTaskRow; idempotentReplay: boolean }> {
   const { data, error } = await supabase().rpc("release_video_credits", {
     p_request_id: args.requestId,
@@ -148,6 +153,7 @@ export async function releaseVideoCredits(args: {
     p_status: args.status ?? "failed",
     p_error_code: args.errorCode ?? null,
     p_error_message: args.errorMessage ?? null,
+    p_require_unsubmitted: args.requireUnsubmitted ?? false,
   });
 
   if (error) {

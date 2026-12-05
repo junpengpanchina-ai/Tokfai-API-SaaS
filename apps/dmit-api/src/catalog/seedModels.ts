@@ -308,6 +308,27 @@ function seedVisibility(status: CatalogSeedStatus): {
   };
 }
 
+/**
+ * Catalog insert flags. minimax-h3 stays unpublished (enabled=false,
+ * visible=false) until a real upstream probe turns it on outside this PR.
+ */
+export function catalogInsertFlags(entry: CatalogSeedEntry): {
+  enabled: boolean;
+  visible: boolean;
+  pricing_enabled: boolean;
+  pricing_visible: boolean;
+} {
+  if (entry.id === "minimax-h3") {
+    return {
+      enabled: false,
+      visible: false,
+      pricing_enabled: false,
+      pricing_visible: false,
+    };
+  }
+  return seedVisibility(entry.status);
+}
+
 export async function syncCatalogModels(): Promise<SyncCatalogResult> {
   const insertedModels: string[] = [];
   const insertedPricing: string[] = [];
@@ -345,7 +366,7 @@ export async function syncCatalogModels(): Promise<SyncCatalogResult> {
   const now = new Date().toISOString();
 
   for (const entry of CATALOG_SEED_ENTRIES) {
-    const flags = seedVisibility(entry.status);
+    const flags = catalogInsertFlags(entry);
     let modelInserted = false;
 
     if (!modelIds.has(entry.id)) {

@@ -290,16 +290,22 @@ export function createVideoGrsaiAdapter(
       const resultUrl = extractResultUrl(parsed);
       const usage = extractUsage(parsed);
 
+      // Success without a result URL is a field anomaly, not an upstream
+      // terminal failure. Callers must keep credits reserved.
       if (status === "succeeded" && !resultUrl) {
-        return {
-          status: "failed",
+        log.warn("video_upstream_invalid_response", {
+          requestId: args.requestId,
+          provider: VIDEO_PROVIDER_ID,
+          upstream_task_id: args.upstreamTaskId,
           upstreamStatus,
-          resultUrl: null,
-          usage,
-          errorCode: "video_missing_result_url",
-          errorMessage: "Upstream succeeded without a result URL.",
-          raw: parsed,
-        };
+          code: "video_upstream_invalid_response",
+        });
+        throw new ApiError({
+          status: 502,
+          message: "Video upstream succeeded without a result URL.",
+          code: "video_upstream_invalid_response",
+          type: "upstream_error",
+        });
       }
 
       return {

@@ -437,11 +437,14 @@ grant execute on function public.settle_video_task(
 -- =============================================================================
 
 create or replace function public.release_video_credits(
-  p_request_id    text,
-  p_user_id       uuid,
-  p_status        text default 'failed',
-  p_error_code    text default null,
-  p_error_message text default null
+  p_request_id            text,
+  p_user_id               uuid,
+  p_status                text default 'failed',
+  p_error_code            text default null,
+  p_error_message         text default null,
+  -- When true, refund only a still-queued reservation that never entered
+  -- submitting. A concurrent submit that already moved the row must not refund.
+  p_require_unsubmitted   boolean default false
 ) returns jsonb
 language plpgsql
 security definer
@@ -488,13 +491,33 @@ begin
     raise exception 'video_task_already_settled' using errcode = '22023';
   end if;
 
+  -- Stale-queued recovery must re-check under the row lock. If submit already
+  -- started, leave credits reserved.
+  if coalesce(p_require_unsubmitted, false)
+     and (
+       v_task.upstream_task_id is not null
+       or v_task.submission_started_at is not null
+       or v_task.status is distinct from 'queued'
+     ) then
+    return jsonb_build_object(
+      'ok', true,
+      'released', false,
+      'idempotent_replay', true,
+      'task', to_jsonb(v_task)
+    );
+  end if;
+
   if v_task.billing_status <> 'reserved' then
     raise exception 'video_task_not_reserved' using errcode = '22023';
   end if;
 
   v_reference_id := 'video_release:' || p_user_id::text || ':' || p_request_id;
 
-  if v_task.reserved_credits > 0 then
+  if v_task.reserved_credits > 0
+     and not exists (
+       select 1 from public.credit_ledger
+       where type = 'refund' and reference_id = v_reference_id
+     ) then
     select credits_balance into v_balance
     from public.profiles
     where id = v_task.user_id
@@ -515,24 +538,16 @@ begin
       updated_at         = now()
     where id = v_task.user_id;
 
-    begin
-      insert into public.credit_ledger (
-        user_id, type, amount, balance_after, reason, reference_id
-      ) values (
-        v_task.user_id,
-        'refund',
-        v_task.reserved_credits,
-        v_new_balance,
-        'Video generation release',
-        v_reference_id
-      );
-    exception
-      when unique_violation then
-        -- Already refunded — keep balances as-is for this race.
-        select credits_balance into v_new_balance
-        from public.profiles
-        where id = v_task.user_id;
-    end;
+    insert into public.credit_ledger (
+      user_id, type, amount, balance_after, reason, reference_id
+    ) values (
+      v_task.user_id,
+      'refund',
+      v_task.reserved_credits,
+      v_new_balance,
+      'Video generation release',
+      v_reference_id
+    );
   end if;
 
   update public.video_generation_tasks set
@@ -564,11 +579,19 @@ exception
   when others then null;
 end$$;
 
+do $$
+begin
+  execute 'revoke all on function public.release_video_credits(text, uuid, text, text, text) from public, anon, authenticated, service_role';
+  execute 'drop function if exists public.release_video_credits(text, uuid, text, text, text)';
+exception
+  when others then null;
+end$$;
+
 revoke all on function public.release_video_credits(
-  text, uuid, text, text, text
+  text, uuid, text, text, text, boolean
 ) from public, anon, authenticated;
 grant execute on function public.release_video_credits(
-  text, uuid, text, text, text
+  text, uuid, text, text, text, boolean
 ) to service_role;
 
 -- Seed catalog row for minimax-h3 — gated off until real upstream probe (TOK-VIDEO-01B).
