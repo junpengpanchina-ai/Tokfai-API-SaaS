@@ -19,6 +19,7 @@ import {
   markVideoTaskSubmitting,
 } from "./tasksDb.js";
 import {
+  assertVideoUpstreamConfigured,
   createVideoGrsaiAdapter,
   type VideoGrsaiAdapter,
 } from "./videoGrsaiAdapter.js";
@@ -149,6 +150,27 @@ function neverEnteredSubmitting(task: VideoGenerationTaskRow): boolean {
     !task.upstream_task_id &&
     !task.submission_started_at
   );
+}
+
+function assertReplayMatchesPersistedTask(
+  task: VideoGenerationTaskRow,
+  input: VideoCreateInput
+): void {
+  const same =
+    String(task.model).toLowerCase() === input.model.toLowerCase() &&
+    String(task.prompt) === input.prompt &&
+    String(task.resolution) === input.resolution &&
+    Number(task.duration) === input.duration;
+  if (!same) {
+    throw new ApiError({
+      status: 409,
+      message:
+        "request_id already reserved with different generation parameters.",
+      code: "video_request_id_params_mismatch",
+      type: "invalid_request_error",
+      publicMessage: "同一 request_id 不能更换生成参数，请使用新的 request_id。",
+    });
+  }
 }
 
 function isAmbiguousSubmitting(task: VideoGenerationTaskRow): boolean {
@@ -389,8 +411,9 @@ export async function createVideoTask(args: {
   idempotentReplay: boolean;
   upstreamCalled: boolean;
 }> {
-  // Feature flag checked before any credit reserve / upstream call.
+  // Feature flag + upstream env checked before any credit reserve.
   assertVideoCapabilityEnabled();
+  assertVideoUpstreamConfigured();
 
   const deps = activeDeps;
   // Missing video env must fail before reserve. The real adapter throws
@@ -507,12 +530,16 @@ export async function createVideoTask(args: {
     }
 
     // Still queued and never submitted — safe to retry submit once.
+    // Reject a body that does not match the reserved job, then submit
+    // the stored prompt / resolution / duration.
     if (neverEnteredSubmitting(task)) {
-  return submitUpstreamAndMarkProcessing({
-    deps,
-    task,
-    idempotentReplay: true,
-  });
+      assertReplayMatchesPersistedTask(task, args.input);
+      assertVideoUpstreamConfigured();
+      return submitUpstreamAndMarkProcessing({
+        deps,
+        task,
+        idempotentReplay: true,
+      });
     }
 
     return {

@@ -56,7 +56,8 @@ function readVideoApiKey(): string {
   return String(process.env.VIDEO_GRSAI_API_KEY ?? "").trim();
 }
 
-function assertVideoEnvConfigured(): { base: string; apiKey: string } {
+/** Public preflight — call before reserving credits so missing env never freezes balance. */
+export function assertVideoUpstreamConfigured(): { base: string; apiKey: string } {
   const base = readVideoBase();
   const apiKey = readVideoApiKey();
   if (!base || !apiKey) {
@@ -69,6 +70,10 @@ function assertVideoEnvConfigured(): { base: string; apiKey: string } {
     });
   }
   return { base, apiKey };
+}
+
+function assertVideoEnvConfigured(): { base: string; apiKey: string } {
+  return assertVideoUpstreamConfigured();
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
