@@ -10,10 +10,13 @@ import {
   createVideoTask,
   getVideoTaskForUser,
 } from "../videos/service.js";
+import { isMinimaxH3VideoEnabled } from "../videos/types.js";
 
 /**
- * TOK-VIDEO-01A — /v1/videos (minimax-h3 text-to-video).
+ * TOK-VIDEO-01A/01B — /v1/videos (minimax-h3 text-to-video).
  * Auth: Tokfai API key only. Isolated from chat/responses/images.
+ * POST gated by TOKFAI_VIDEO_MINIMAX_H3_ENABLED (default off).
+ * GET of existing tasks remains available regardless of the flag.
  */
 export const videoRoutes = new Hono();
 
@@ -25,6 +28,17 @@ function apiKeyOf(c: { get: (key: never) => unknown }): VerifiedApiKey {
 }
 
 videoRoutes.post("/v1/videos", async (c) => {
+  // Capability gate before parsing cost-sensitive work / reserve.
+  if (!isMinimaxH3VideoEnabled()) {
+    throw new ApiError({
+      status: 403,
+      message: "Video generation for minimax-h3 is not enabled.",
+      code: "capability_not_available",
+      type: "invalid_request_error",
+      publicMessage: "视频生成能力暂未开放。",
+    });
+  }
+
   const apiKey = apiKeyOf(c);
   const middlewareRequestId = c.get("requestId" as never) as string;
 

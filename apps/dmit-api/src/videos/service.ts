@@ -1,5 +1,8 @@
 /**
- * TOK-VIDEO-01A — video task orchestration (reserve → upstream → settle/release).
+ * TOK-VIDEO-01A/01B — video task orchestration (reserve → submit → settle/release).
+ *
+ * State: queued → submitting → processing → succeeded|failed|timeout
+ * Tenant isolation: all billing/DB ops scoped by (user_id, request_id) or task UUID.
  */
 
 import { ApiError } from "../errors.js";
@@ -11,7 +14,9 @@ import {
 } from "./billing.js";
 import {
   loadOwnedVideoTask,
+  markVideoTaskNeedsReconcile,
   markVideoTaskProcessing,
+  markVideoTaskSubmitting,
 } from "./tasksDb.js";
 import {
   createVideoGrsaiAdapter,
@@ -21,17 +26,21 @@ import { computeReservedCredits } from "./validate.js";
 import { buildPublicVideoTaskResponse } from "./publicResponse.js";
 import {
   VIDEO_PROVIDER_ID,
+  isMinimaxH3VideoEnabled,
   type VideoCreateInput,
   type VideoGenerationTaskRow,
   type VideoPublicTaskResponse,
 } from "./types.js";
 
-const DEFAULT_HARD_TIMEOUT_MS = 15 * 60 * 1000;
+/** Local observation window — does NOT authorize auto-refund alone. */
+const DEFAULT_OBSERVE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const UPSTREAM_ID_SAVE_ATTEMPTS = 3;
+const UPSTREAM_ID_SAVE_RETRY_MS = 50;
 
-function hardTimeoutMs(): number {
+function observeTimeoutMs(): number {
   const raw = Number(process.env.VIDEO_TASK_TIMEOUT_MS);
   if (Number.isFinite(raw) && raw > 0) return raw;
-  return DEFAULT_HARD_TIMEOUT_MS;
+  return DEFAULT_OBSERVE_TIMEOUT_MS;
 }
 
 function num(value: number | string | null | undefined): number {
@@ -43,13 +52,19 @@ function num(value: number | string | null | undefined): number {
   return 0;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export type VideoServiceDeps = {
   adapter: VideoGrsaiAdapter;
   reserve: typeof reserveVideoCredits;
   settle: typeof settleVideoTask;
   release: typeof releaseVideoCredits;
   loadOwned: typeof loadOwnedVideoTask;
+  markSubmitting: typeof markVideoTaskSubmitting;
   markProcessing: typeof markVideoTaskProcessing;
+  markNeedsReconcile: typeof markVideoTaskNeedsReconcile;
 };
 
 const defaultDeps: VideoServiceDeps = {
@@ -58,7 +73,9 @@ const defaultDeps: VideoServiceDeps = {
   settle: settleVideoTask,
   release: releaseVideoCredits,
   loadOwned: loadOwnedVideoTask,
+  markSubmitting: markVideoTaskSubmitting,
   markProcessing: markVideoTaskProcessing,
+  markNeedsReconcile: markVideoTaskNeedsReconcile,
 };
 
 let activeDeps: VideoServiceDeps = defaultDeps;
@@ -94,9 +111,6 @@ function reconcileUsage(args: {
       reconcileDelta: upstream - args.reserved,
     };
   }
-  // Prefer reserved amount as customer charge when upstream reports less? Contract:
-  // "本轮以已预扣金额为客户扣费上限" — cap at reserved. If upstream less, still settle
-  // reserved as the freeze conversion (no second debit). Keep reserved as final.
   if (upstream < args.reserved) {
     return {
       finalCredits: args.reserved,
@@ -111,6 +125,197 @@ function reconcileUsage(args: {
   };
 }
 
+function assertVideoCapabilityEnabled(): void {
+  if (!isMinimaxH3VideoEnabled()) {
+    throw new ApiError({
+      status: 403,
+      message: "Video generation for minimax-h3 is not enabled.",
+      code: "capability_not_available",
+      type: "invalid_request_error",
+      publicMessage: "视频生成能力暂未开放。",
+    });
+  }
+}
+
+function isPastObserveTimeout(task: VideoGenerationTaskRow): boolean {
+  const ageMs = Date.now() - Date.parse(task.created_at);
+  return Number.isFinite(ageMs) && ageMs > observeTimeoutMs();
+}
+
+function neverEnteredSubmitting(task: VideoGenerationTaskRow): boolean {
+  return (
+    task.status === "queued" &&
+    !task.upstream_task_id &&
+    !task.submission_started_at
+  );
+}
+
+function isAmbiguousSubmitting(task: VideoGenerationTaskRow): boolean {
+  return (
+    (task.status === "submitting" || Boolean(task.submission_started_at)) &&
+    !task.upstream_task_id
+  );
+}
+
+async function saveUpstreamTaskIdWithRetry(args: {
+  deps: VideoServiceDeps;
+  task: VideoGenerationTaskRow;
+  upstreamTaskId: string;
+  upstreamStatus: string | null;
+}): Promise<VideoGenerationTaskRow> {
+  const { deps, task, upstreamTaskId, upstreamStatus } = args;
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= UPSTREAM_ID_SAVE_ATTEMPTS; attempt++) {
+    try {
+      return await deps.markProcessing({
+        taskId: task.id,
+        userId: task.user_id,
+        requestId: task.request_id,
+        upstreamTaskId,
+        upstreamStatus,
+      });
+    } catch (err) {
+      lastErr = err;
+      if (attempt < UPSTREAM_ID_SAVE_ATTEMPTS) {
+        await sleep(UPSTREAM_ID_SAVE_RETRY_MS * attempt);
+      }
+    }
+  }
+
+  // P0: upstream accepted but local persist failed — never refund, never resubmit.
+  log.error("video_upstream_id_persist_failed_p0", {
+    severity: "P0",
+    request_id: task.request_id,
+    user_id: task.user_id,
+    task_id: task.id,
+    upstream_task_id: upstreamTaskId,
+    attempts: UPSTREAM_ID_SAVE_ATTEMPTS,
+    error:
+      lastErr instanceof Error
+        ? lastErr.message
+        : lastErr instanceof ApiError
+          ? lastErr.message
+          : "unknown",
+  });
+
+  try {
+    await deps.markNeedsReconcile({
+      taskId: task.id,
+      userId: task.user_id,
+      requestId: task.request_id,
+      errorCode: "video_upstream_id_persist_failed",
+      errorMessage:
+        "Upstream accepted the job but saving upstream_task_id failed. Manual reconcile required.",
+    });
+  } catch (markErr) {
+    log.error("video_upstream_id_persist_reconcile_mark_failed_p0", {
+      severity: "P0",
+      request_id: task.request_id,
+      user_id: task.user_id,
+      upstream_task_id: upstreamTaskId,
+      error: markErr instanceof Error ? markErr.message : "unknown",
+    });
+  }
+
+  throw new ApiError({
+    status: 500,
+    message: "Failed to persist upstream video task id.",
+    code: "video_upstream_id_persist_failed",
+    type: "server_error",
+  });
+}
+
+async function submitUpstreamAndMarkProcessing(args: {
+  deps: VideoServiceDeps;
+  input: VideoCreateInput;
+  task: VideoGenerationTaskRow;
+  idempotentReplay: boolean;
+}): Promise<{
+  response: VideoPublicTaskResponse;
+  idempotentReplay: boolean;
+  upstreamCalled: boolean;
+}> {
+  const { deps, input, task, idempotentReplay } = args;
+
+  // Atomically claim queued → submitting before any upstream call.
+  const claimed = await deps.markSubmitting({
+    taskId: task.id,
+    userId: task.user_id,
+    requestId: task.request_id,
+  });
+
+  if (!claimed) {
+    // Lost race or already past queued — reload and do not resubmit.
+    const current = await deps.loadOwned({
+      requestId: task.request_id,
+      userId: task.user_id,
+    });
+    return {
+      response: buildPublicVideoTaskResponse(current),
+      idempotentReplay: true,
+      upstreamCalled: false,
+    };
+  }
+
+  let submit;
+  try {
+    submit = await deps.adapter.submitTextToVideo({
+      model: input.model,
+      prompt: input.prompt,
+      resolution: input.resolution,
+      duration: input.duration,
+      requestId: task.request_id,
+    });
+  } catch (err) {
+    const code =
+      err instanceof ApiError ? err.code ?? "video_upstream_error" : "video_upstream_error";
+    const message =
+      err instanceof ApiError
+        ? err.publicMessage ?? err.message
+        : "Video upstream submit failed.";
+
+    // Already in submitting without upstream id → ambiguous. No refund.
+    const reconciled = await deps.markNeedsReconcile({
+      taskId: claimed.id,
+      userId: claimed.user_id,
+      requestId: claimed.request_id,
+      errorCode: code,
+      errorMessage: message,
+    });
+
+    log.warn("video_upstream_submit_failed_needs_reconcile", {
+      request_id: claimed.request_id,
+      user_id: claimed.user_id,
+      task_id: claimed.id,
+      code,
+      billing_status: reconciled.billing_status,
+      needs_reconcile: true,
+    });
+
+    throw err instanceof ApiError
+      ? err
+      : new ApiError({
+          status: 502,
+          message: "Video upstream submit failed.",
+          code: "video_upstream_error",
+          type: "upstream_error",
+        });
+  }
+
+  const processing = await saveUpstreamTaskIdWithRetry({
+    deps,
+    task: claimed,
+    upstreamTaskId: submit.upstreamTaskId,
+    upstreamStatus: submit.upstreamStatus,
+  });
+
+  return {
+    response: buildPublicVideoTaskResponse(processing),
+    idempotentReplay,
+    upstreamCalled: true,
+  };
+}
+
 export async function createVideoTask(args: {
   input: VideoCreateInput;
   requestId: string;
@@ -122,6 +327,9 @@ export async function createVideoTask(args: {
   idempotentReplay: boolean;
   upstreamCalled: boolean;
 }> {
+  // Feature flag checked before any credit reserve / upstream call.
+  assertVideoCapabilityEnabled();
+
   const deps = activeDeps;
   const reserved = computeReservedCredits(args.input);
   if (reserved <= 0) {
@@ -146,35 +354,34 @@ export async function createVideoTask(args: {
     tenantId: args.tenantId ?? null,
   });
 
+  // Defense-in-depth ownership check.
+  if (reservedResult.task.user_id !== args.userId) {
+    throw new ApiError({
+      status: 404,
+      message: "Video generation not found.",
+      code: "not_found",
+      type: "invalid_request_error",
+    });
+  }
+
   if (reservedResult.idempotentReplay) {
-    // Defense-in-depth: never return another user's task on replay.
-    if (reservedResult.task.user_id !== args.userId) {
-      throw new ApiError({
-        status: 409,
-        message: "request_id already used by another account.",
-        code: "video_request_id_conflict",
-        type: "invalid_request_error",
-      });
-    }
+    const task = reservedResult.task;
 
-    // Recover abandoned queued reservation (process crash before upstream id saved).
-    const abandoned =
-      reservedResult.task.status === "queued" &&
-      reservedResult.task.billing_status === "reserved" &&
-      !reservedResult.task.upstream_task_id;
-
-    if (!abandoned) {
+    // Same request_id retry must never create another upstream video once
+    // submission has started or an upstream id exists.
+    if (task.upstream_task_id || isAmbiguousSubmitting(task)) {
       return {
-        response: buildPublicVideoTaskResponse(reservedResult.task),
+        response: buildPublicVideoTaskResponse(task),
         idempotentReplay: true,
         upstreamCalled: false,
       };
     }
 
-    const ageMs = Date.now() - Date.parse(reservedResult.task.created_at);
-    if (Number.isFinite(ageMs) && ageMs > hardTimeoutMs()) {
+    // Stale queued that never entered submitting — release within observe window.
+    if (neverEnteredSubmitting(task) && isPastObserveTimeout(task)) {
       const released = await deps.release({
         requestId: args.requestId,
+        userId: args.userId,
         status: "timeout",
         errorCode: "video_task_timeout",
         errorMessage: "Video generation timed out before upstream submit.",
@@ -186,90 +393,29 @@ export async function createVideoTask(args: {
       };
     }
 
-    // Still within window — retry upstream submit once for this reserved task.
-    return submitUpstreamAndMarkProcessing({
-      deps,
-      input: args.input,
-      requestId: args.requestId,
+    // Still queued and never submitted — safe to retry submit once.
+    if (neverEnteredSubmitting(task)) {
+      return submitUpstreamAndMarkProcessing({
+        deps,
+        input: args.input,
+        task,
+        idempotentReplay: true,
+      });
+    }
+
+    return {
+      response: buildPublicVideoTaskResponse(task),
       idempotentReplay: true,
-    });
+      upstreamCalled: false,
+    };
   }
 
   return submitUpstreamAndMarkProcessing({
     deps,
     input: args.input,
-    requestId: args.requestId,
+    task: reservedResult.task,
     idempotentReplay: false,
   });
-}
-
-async function submitUpstreamAndMarkProcessing(args: {
-  deps: VideoServiceDeps;
-  input: VideoCreateInput;
-  requestId: string;
-  idempotentReplay: boolean;
-}): Promise<{
-  response: VideoPublicTaskResponse;
-  idempotentReplay: boolean;
-  upstreamCalled: boolean;
-}> {
-  const { deps, input, requestId, idempotentReplay } = args;
-  let submit;
-  try {
-    submit = await deps.adapter.submitTextToVideo({
-      model: input.model,
-      prompt: input.prompt,
-      resolution: input.resolution,
-      duration: input.duration,
-      requestId,
-    });
-  } catch (err) {
-    const code =
-      err instanceof ApiError ? err.code ?? "video_upstream_error" : "video_upstream_error";
-    const message =
-      err instanceof ApiError
-        ? err.publicMessage ?? err.message
-        : "Video upstream submit failed.";
-
-    const released = await deps.release({
-      requestId,
-      status: "failed",
-      errorCode: code,
-      errorMessage: message,
-    });
-
-    log.warn("video_upstream_submit_failed_released", {
-      requestId,
-      code,
-      billing_status: released.task.billing_status,
-    });
-
-    throw err instanceof ApiError
-      ? err
-      : new ApiError({
-          status: 502,
-          message: "Video upstream submit failed.",
-          code: "video_upstream_error",
-          type: "upstream_error",
-        });
-  }
-
-  const processing = await deps.markProcessing({
-    requestId,
-    upstreamTaskId: submit.upstreamTaskId,
-    upstreamStatus: submit.upstreamStatus,
-  });
-
-  return {
-    response: buildPublicVideoTaskResponse(processing),
-    idempotentReplay,
-    upstreamCalled: true,
-  };
-}
-
-function isPastHardTimeout(task: VideoGenerationTaskRow): boolean {
-  const ageMs = Date.now() - Date.parse(task.created_at);
-  return Number.isFinite(ageMs) && ageMs > hardTimeoutMs();
 }
 
 async function settleFromPoll(
@@ -284,6 +430,7 @@ async function settleFromPoll(
   });
   const settled = await deps.settle({
     requestId: task.request_id,
+    userId: task.user_id,
     finalCredits: recon.finalCredits,
     resultUrl: poll.resultUrl,
     upstreamStatus: poll.upstreamStatus,
@@ -302,14 +449,31 @@ async function applyUpstreamPoll(
     return task;
   }
 
-  // Abandoned queued reservation with no upstream id — timeout can release credits.
+  // Ambiguous submitting without upstream id — never auto-refund.
+  if (isAmbiguousSubmitting(task) && !task.upstream_task_id) {
+    if (!task.needs_reconcile) {
+      return deps.markNeedsReconcile({
+        taskId: task.id,
+        userId: task.user_id,
+        requestId: task.request_id,
+        errorCode: "pending_reconciliation",
+        errorMessage:
+          "Video submission state is ambiguous; credits remain reserved pending reconciliation.",
+      });
+    }
+    return task;
+  }
+
+  // Queued and never entered submitting — safe to release after observe timeout.
   if (!task.upstream_task_id) {
     if (
+      neverEnteredSubmitting(task) &&
       task.billing_status === "reserved" &&
-      isPastHardTimeout(task)
+      isPastObserveTimeout(task)
     ) {
       const released = await deps.release({
         requestId: task.request_id,
+        userId: task.user_id,
         status: "timeout",
         errorCode: "video_task_timeout",
         errorMessage: "Video generation timed out before upstream submit.",
@@ -319,19 +483,53 @@ async function applyUpstreamPoll(
     return task;
   }
 
-  // Always poll upstream first — never refund a completed job on late client poll.
-  const poll = await deps.adapter.pollResult({
-    upstreamTaskId: task.upstream_task_id,
-    requestId: task.request_id,
-  });
+  // Always poll Grsai first when upstream_task_id exists.
+  let poll: Awaited<ReturnType<VideoGrsaiAdapter["pollResult"]>>;
+  try {
+    poll = await deps.adapter.pollResult({
+      upstreamTaskId: task.upstream_task_id,
+      requestId: task.request_id,
+    });
+  } catch (err) {
+    const code =
+      err instanceof ApiError ? err.code ?? "video_poll_failed" : "video_poll_failed";
+    const message =
+      err instanceof ApiError
+        ? err.publicMessage ?? err.message
+        : "Video upstream poll failed.";
+
+    log.warn("video_poll_network_or_http_error", {
+      request_id: task.request_id,
+      user_id: task.user_id,
+      task_id: task.id,
+      upstream_task_id: task.upstream_task_id,
+      code,
+      needs_reconcile: true,
+      observe_timeout_exceeded: isPastObserveTimeout(task),
+    });
+
+    // Network / HTTP / malformed — keep reserved, mark needs_reconcile. No refund.
+    if (!task.needs_reconcile) {
+      return deps.markNeedsReconcile({
+        taskId: task.id,
+        userId: task.user_id,
+        requestId: task.request_id,
+        errorCode: code,
+        errorMessage: message,
+      });
+    }
+    return task;
+  }
 
   if (poll.status === "succeeded") {
     return settleFromPoll(task, poll);
   }
 
   if (poll.status === "failed" || poll.status === "timeout") {
+    // Only explicit upstream terminal failure/timeout may release credits.
     const released = await deps.release({
       requestId: task.request_id,
+      userId: task.user_id,
       status: poll.status === "timeout" ? "timeout" : "failed",
       errorCode: poll.errorCode ?? "video_upstream_failed",
       errorMessage: poll.errorMessage ?? "Video generation failed.",
@@ -339,15 +537,25 @@ async function applyUpstreamPoll(
     return released.task;
   }
 
-  // Still processing upstream — only then apply local hard timeout.
-  if (isPastHardTimeout(task)) {
-    const released = await deps.release({
-      requestId: task.request_id,
-      status: "timeout",
-      errorCode: "video_task_timeout",
-      errorMessage: "Video generation timed out.",
+  // Still processing (even past local observe timeout) — never auto-refund.
+  if (isPastObserveTimeout(task)) {
+    log.warn("video_observe_timeout_still_processing", {
+      request_id: task.request_id,
+      user_id: task.user_id,
+      task_id: task.id,
+      upstream_task_id: task.upstream_task_id,
+      needs_reconcile: true,
     });
-    return released.task;
+    if (!task.needs_reconcile) {
+      return deps.markNeedsReconcile({
+        taskId: task.id,
+        userId: task.user_id,
+        requestId: task.request_id,
+        errorCode: "video_observe_timeout_still_processing",
+        errorMessage:
+          "Local observe window exceeded but upstream is still processing; credits remain reserved.",
+      });
+    }
   }
 
   return task;
@@ -368,11 +576,27 @@ export async function getVideoTaskForUser(args: {
     try {
       task = await applyUpstreamPoll(task);
     } catch (err) {
-      // Ownership already verified; sync failures should not leak other users' data.
       log.warn("video_poll_sync_failed", {
-        requestId: args.requestId,
+        request_id: args.requestId,
+        user_id: args.userId,
         code: err instanceof ApiError ? err.code : "video_poll_failed",
       });
+      // Best-effort mark reconcile on unexpected sync errors when upstream id exists.
+      if (task.upstream_task_id && !task.needs_reconcile) {
+        try {
+          task = await deps.markNeedsReconcile({
+            taskId: task.id,
+            userId: task.user_id,
+            requestId: task.request_id,
+            errorCode:
+              err instanceof ApiError ? err.code ?? "video_poll_failed" : "video_poll_failed",
+            errorMessage:
+              err instanceof Error ? err.message : "Video poll sync failed.",
+          });
+        } catch {
+          // leave task as-is
+        }
+      }
     }
   }
 

@@ -1,5 +1,6 @@
 /**
- * TOK-VIDEO-01A — wrappers around reserve / settle / release RPCs.
+ * TOK-VIDEO-01A/01B — wrappers around reserve / settle / release RPCs.
+ * settle/release always pass p_user_id (tenant isolation).
  */
 
 import { ApiError } from "../errors.js";
@@ -60,18 +61,6 @@ export async function reserveVideoCredits(args: {
         publicMessage: "算力积分不足，请充值后再试。",
       });
     }
-    const msg = String(error.message ?? "").toLowerCase();
-    if (
-      msg.includes("video_request_id_conflict") ||
-      String(error.code ?? "") === "23514"
-    ) {
-      throw new ApiError({
-        status: 409,
-        message: "request_id already used by another account.",
-        code: "video_request_id_conflict",
-        type: "invalid_request_error",
-      });
-    }
     throw ApiError.internal(
       `reserve_video_credits failed: ${error.message}`,
       "video_reserve_failed"
@@ -101,6 +90,7 @@ export async function reserveVideoCredits(args: {
 
 export async function settleVideoTask(args: {
   requestId: string;
+  userId: string;
   finalCredits: number;
   resultUrl?: string | null;
   upstreamStatus?: string | null;
@@ -110,6 +100,7 @@ export async function settleVideoTask(args: {
 }): Promise<{ task: VideoGenerationTaskRow; idempotentReplay: boolean }> {
   const { data, error } = await supabase().rpc("settle_video_task", {
     p_request_id: args.requestId,
+    p_user_id: args.userId,
     p_final_credits: args.finalCredits,
     p_result_url: args.resultUrl ?? null,
     p_upstream_status: args.upstreamStatus ?? null,
@@ -119,6 +110,10 @@ export async function settleVideoTask(args: {
   });
 
   if (error) {
+    const msg = String(error.message ?? "").toLowerCase();
+    if (msg.includes("video_task_not_found") || String(error.code ?? "") === "P0002") {
+      throw ApiError.notFound("Video generation not found.", "not_found");
+    }
     throw ApiError.internal(
       `settle_video_task failed: ${error.message}`,
       "video_settle_failed"
@@ -142,18 +137,24 @@ export async function settleVideoTask(args: {
 
 export async function releaseVideoCredits(args: {
   requestId: string;
+  userId: string;
   status?: Extract<VideoTaskStatus, "failed" | "timeout">;
   errorCode?: string | null;
   errorMessage?: string | null;
 }): Promise<{ task: VideoGenerationTaskRow; idempotentReplay: boolean }> {
   const { data, error } = await supabase().rpc("release_video_credits", {
     p_request_id: args.requestId,
+    p_user_id: args.userId,
     p_status: args.status ?? "failed",
     p_error_code: args.errorCode ?? null,
     p_error_message: args.errorMessage ?? null,
   });
 
   if (error) {
+    const msg = String(error.message ?? "").toLowerCase();
+    if (msg.includes("video_task_not_found") || String(error.code ?? "") === "P0002") {
+      throw ApiError.notFound("Video generation not found.", "not_found");
+    }
     throw ApiError.internal(
       `release_video_credits failed: ${error.message}`,
       "video_release_failed"

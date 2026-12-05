@@ -11,7 +11,7 @@ export type CatalogSeedEntry = {
   model_type: "chat" | "image" | "video" | "other";
   status: CatalogSeedStatus;
   sort_order: number;
-  billing_type: "chat" | "image";
+  billing_type: "chat" | "image" | "video";
   input_credits_per_million_tokens: number;
   output_credits_per_million_tokens: number;
   image_credits_per_generation: number;
@@ -269,11 +269,11 @@ export const CATALOG_SEED_ENTRIES: CatalogSeedEntry[] = [
     id: "minimax-h3",
     display_name: "MiniMax H3",
     model_type: "video",
-    status: "available",
+    // Gated off until real upstream probe; TOKFAI_VIDEO_MINIMAX_H3_ENABLED.
+    status: "coming_soon",
     sort_order: 410,
-    // DB billing_type historically chat|image; per-second video rates live in
-    // apps/dmit-api/src/videos/videoPricing.ts (TOK-VIDEO-01A).
-    billing_type: "image",
+    // Per-second video rates live in videos/videoPricing.ts (TOK-VIDEO-01B).
+    billing_type: "video",
     input_credits_per_million_tokens: 0,
     output_credits_per_million_tokens: 0,
     image_credits_per_generation: 0,

@@ -229,6 +229,7 @@ export function createVideoGrsaiAdapter(
         prompt: args.prompt,
         resolution: args.resolution,
         duration: args.duration,
+        replyType: "json",
       };
       const parsed = await fetchJson(
         url,

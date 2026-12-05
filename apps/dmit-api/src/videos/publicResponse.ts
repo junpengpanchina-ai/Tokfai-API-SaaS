@@ -20,10 +20,25 @@ function toEpochSeconds(iso: string | null | undefined): number | null {
   return Math.floor(ms / 1000);
 }
 
+function resolvePublicStatus(task: VideoGenerationTaskRow): VideoTaskStatus {
+  // Ambiguous submitting with no upstream id → pending_reconciliation.
+  if (
+    task.status === "submitting" &&
+    !task.upstream_task_id &&
+    task.needs_reconcile
+  ) {
+    return "pending_reconciliation";
+  }
+  if (task.status === "submitting") {
+    return "submitting";
+  }
+  return task.status as VideoTaskStatus;
+}
+
 export function buildPublicVideoTaskResponse(
   task: VideoGenerationTaskRow
 ): VideoPublicTaskResponse {
-  const status = task.status as VideoTaskStatus;
+  const status = resolvePublicStatus(task);
   const error =
     task.error_code || task.error_message
       ? {
