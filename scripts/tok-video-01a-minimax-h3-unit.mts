@@ -158,6 +158,14 @@ function makeMemoryBilling() {
         reserveCalls += 1;
         const existing = tasks.get(args.requestId);
         if (existing) {
+          if (existing.user_id !== args.userId) {
+            throw new ApiError({
+              status: 409,
+              message: "request_id already used by another account.",
+              code: "video_request_id_conflict",
+              type: "invalid_request_error",
+            });
+          }
           return { task: existing, idempotentReplay: true, balanceAfter: balances.get(args.userId) ?? 0 };
         }
         const bal = balances.get(args.userId) ?? 0;
@@ -621,6 +629,116 @@ assert(
     denied = e instanceof ApiError && (e.code === "not_found" || e.status === 404);
   }
   assert(denied, "8. different user cannot read task");
+
+  let conflict = false;
+  try {
+    await createVideoTask({
+      input: {
+        model: "minimax-h3",
+        prompt: "hijack",
+        resolution: "480p",
+        duration: 1,
+      },
+      requestId: "req_owner",
+      userId: "user-b",
+      apiKeyId: "key-b",
+    });
+  } catch (e) {
+    conflict =
+      e instanceof ApiError && e.code === "video_request_id_conflict";
+  }
+  assert(conflict, "8b. cross-user request_id conflict rejected");
+  __videoServiceTestSetDeps(null);
+}
+
+{
+  // Codex P1: late poll must settle upstream success, not refund.
+  const mem = makeMemoryBilling();
+  __videoServiceTestSetDeps(mem.deps);
+  await createVideoTask({
+    input: {
+      model: "minimax-h3",
+      prompt: "late",
+      resolution: "480p",
+      duration: 5,
+    },
+    requestId: "req_late_poll",
+    userId: "user-a",
+    apiKeyId: "key-a",
+  });
+  const task = mem.tasks.get("req_late_poll")!;
+  task.created_at = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+  const balBefore = mem.balances.get("user-a");
+  const got = await getVideoTaskForUser({
+    requestId: "req_late_poll",
+    userId: "user-a",
+  });
+  assert(
+    got.status === "succeeded" &&
+      got.billing_status === "settled" &&
+      mem.balances.get("user-a") === balBefore &&
+      mem.stats().releaseCalls === 0,
+    "Codex P1: late poll settles upstream success (no refund)"
+  );
+  __videoServiceTestSetDeps(null);
+}
+
+{
+  // Codex P2: abandoned queued (no upstream id) can timeout-release.
+  const mem = makeMemoryBilling();
+  __videoServiceTestSetDeps({
+    ...mem.deps,
+    adapter: {
+      async submitTextToVideo() {
+        throw new Error("should not submit on stale GET");
+      },
+      async pollResult() {
+        throw new Error("should not poll");
+      },
+    },
+  });
+  // Manually insert abandoned reserved task (crash after reserve).
+  const now = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+  mem.balances.set("user-a", 100_000 - 1250);
+  mem.tasks.set("req_abandoned", {
+    id: "uuid_abandoned",
+    request_id: "req_abandoned",
+    user_id: "user-a",
+    api_key_id: "key-a",
+    tenant_id: null,
+    provider: "video_grsai",
+    model: "minimax-h3",
+    upstream_task_id: null,
+    status: "queued",
+    prompt: "stuck",
+    resolution: "480p",
+    duration: 1,
+    reserved_credits: 1250,
+    final_credits: 0,
+    refunded_credits: 0,
+    billing_status: "reserved",
+    result_url: null,
+    upstream_status: null,
+    upstream_usage: null,
+    needs_reconcile: false,
+    reconcile_delta: null,
+    error_code: null,
+    error_message: null,
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  });
+  const got = await getVideoTaskForUser({
+    requestId: "req_abandoned",
+    userId: "user-a",
+  });
+  assert(
+    got.status === "timeout" &&
+      got.billing_status === "released" &&
+      mem.balances.get("user-a") === 100_000 &&
+      mem.stats().releaseCalls === 1,
+    "Codex P2: abandoned queued reservation times out and releases"
+  );
   __videoServiceTestSetDeps(null);
 }
 

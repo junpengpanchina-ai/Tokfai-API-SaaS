@@ -162,6 +162,10 @@ begin
   where request_id = p_request_id;
 
   if v_existing.id is not null then
+    -- Idempotency is scoped to the owning user — never leak another user's task.
+    if v_existing.user_id <> p_user_id then
+      raise exception 'video_request_id_conflict' using errcode = '23514';
+    end if;
     return jsonb_build_object(
       'ok', true,
       'idempotent_replay', true,
@@ -252,6 +256,9 @@ exception
     from public.video_generation_tasks
     where request_id = p_request_id;
     if v_existing.id is not null then
+      if v_existing.user_id <> p_user_id then
+        raise exception 'video_request_id_conflict' using errcode = '23514';
+      end if;
       return jsonb_build_object(
         'ok', true,
         'idempotent_replay', true,
