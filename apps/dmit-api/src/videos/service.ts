@@ -19,6 +19,7 @@ import {
   markVideoTaskSubmitting,
 } from "./tasksDb.js";
 import {
+  assertVideoUpstreamConfigured,
   createVideoGrsaiAdapter,
   type VideoGrsaiAdapter,
 } from "./videoGrsaiAdapter.js";
@@ -31,6 +32,7 @@ import {
   type VideoGenerationTaskRow,
   type VideoPublicTaskResponse,
 } from "./types.js";
+import type { VideoResolution } from "./videoPricing.js";
 
 /** Local observation window — does NOT authorize auto-refund alone. */
 const DEFAULT_OBSERVE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
@@ -148,6 +150,37 @@ function neverEnteredSubmitting(task: VideoGenerationTaskRow): boolean {
     !task.upstream_task_id &&
     !task.submission_started_at
   );
+}
+
+/** Rebuild submit payload from the reserved row — never trust retry body params. */
+function persistedCreateInputFromTask(task: VideoGenerationTaskRow): VideoCreateInput {
+  return {
+    model: String(task.model),
+    prompt: String(task.prompt),
+    resolution: task.resolution as VideoResolution,
+    duration: Number(task.duration),
+  };
+}
+
+function assertReplayMatchesPersistedTask(
+  task: VideoGenerationTaskRow,
+  input: VideoCreateInput
+): void {
+  const same =
+    String(task.model).toLowerCase() === input.model.toLowerCase() &&
+    String(task.prompt) === input.prompt &&
+    String(task.resolution) === input.resolution &&
+    Number(task.duration) === input.duration;
+  if (!same) {
+    throw new ApiError({
+      status: 409,
+      message:
+        "request_id already reserved with different generation parameters.",
+      code: "video_request_id_params_mismatch",
+      type: "invalid_request_error",
+      publicMessage: "同一 request_id 不能更换生成参数，请使用新的 request_id。",
+    });
+  }
 }
 
 function isAmbiguousSubmitting(task: VideoGenerationTaskRow): boolean {
@@ -324,8 +357,9 @@ export async function createVideoTask(args: {
   idempotentReplay: boolean;
   upstreamCalled: boolean;
 }> {
-  // Feature flag checked before any credit reserve / upstream call.
+  // Feature flag + upstream env checked before any credit reserve.
   assertVideoCapabilityEnabled();
+  assertVideoUpstreamConfigured();
 
   const deps = activeDeps;
   const reserved = computeReservedCredits(args.input);
@@ -439,10 +473,13 @@ export async function createVideoTask(args: {
     }
 
     // Still queued and never submitted — safe to retry submit once.
+    // Codex P1: submit persisted reservation params, not the retry body.
     if (neverEnteredSubmitting(task)) {
+      assertReplayMatchesPersistedTask(task, args.input);
+      assertVideoUpstreamConfigured();
       return submitUpstreamAndMarkProcessing({
         deps,
-        input: args.input,
+        input: persistedCreateInputFromTask(task),
         task,
         idempotentReplay: true,
       });

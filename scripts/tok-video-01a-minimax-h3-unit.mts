@@ -26,6 +26,9 @@ function ensureDummyEnv(): void {
   set("TOKFAI_REDIS_ENABLED", "false");
   // 01B tests enable the gray switch unless a case explicitly disables it.
   process.env.TOKFAI_VIDEO_MINIMAX_H3_ENABLED = "true";
+  // Isolated video upstream env — required before reserve (Codex P2).
+  set("VIDEO_GRSAI_API_BASE", "https://video-upstream.test");
+  set("VIDEO_GRSAI_API_KEY", "test-video-key");
   // Keep observe window short for timeout-related unit cases unless overridden.
   process.env.VIDEO_TASK_TIMEOUT_MS = String(2 * 60 * 60 * 1000);
 }
@@ -1418,6 +1421,185 @@ assert(
     computeReservedCredits(input) === 3750 * 10,
     "1080p 10s pricing"
   );
+}
+
+{
+  // Codex P2: missing VIDEO_GRSAI_* must reject before reserve.
+  const prevBase = process.env.VIDEO_GRSAI_API_BASE;
+  const prevKey = process.env.VIDEO_GRSAI_API_KEY;
+  delete process.env.VIDEO_GRSAI_API_BASE;
+  delete process.env.VIDEO_GRSAI_API_KEY;
+  const mem = makeMemoryBilling();
+  __videoServiceTestSetDeps(mem.deps);
+  let blocked = false;
+  try {
+    await createVideoTask({
+      input: {
+        model: "minimax-h3",
+        prompt: "no-env",
+        resolution: "480p",
+        duration: 1,
+      },
+      requestId: "req_no_env",
+      userId: "user-a",
+      apiKeyId: "key-a",
+    });
+  } catch (e) {
+    blocked =
+      e instanceof ApiError && e.code === "video_upstream_not_configured";
+  }
+  assert(
+    blocked &&
+      mem.stats().reserveCalls === 0 &&
+      mem.stats().upstreamSubmitCalls === 0 &&
+      mem.balances.get("user-a") === 100_000,
+    "Codex P2: missing VIDEO_GRSAI_* rejects before reserve"
+  );
+  if (prevBase === undefined) delete process.env.VIDEO_GRSAI_API_BASE;
+  else process.env.VIDEO_GRSAI_API_BASE = prevBase;
+  if (prevKey === undefined) delete process.env.VIDEO_GRSAI_API_KEY;
+  else process.env.VIDEO_GRSAI_API_KEY = prevKey;
+  __videoServiceTestSetDeps(null);
+}
+
+{
+  // Codex P1: queued recovery must submit persisted params, not retry body.
+  const mem = makeMemoryBilling();
+  let submittedDuration: number | null = null;
+  let submittedResolution: string | null = null;
+  __videoServiceTestSetDeps({
+    ...mem.deps,
+    adapter: {
+      async submitTextToVideo(args) {
+        submittedDuration = args.duration;
+        submittedResolution = args.resolution;
+        return {
+          upstreamTaskId: "up_persisted_params",
+          upstreamStatus: "processing",
+          raw: {},
+        };
+      },
+      async pollResult() {
+        return {
+          status: "processing" as const,
+          upstreamStatus: "processing",
+          resultUrl: null,
+          usage: null,
+          errorCode: null,
+          errorMessage: null,
+          raw: {},
+        };
+      },
+    },
+  });
+
+  const now = new Date().toISOString();
+  mem.balances.set("user-a", 100_000 - 1250);
+  mem.tasks.set(taskKey("user-a", "req_param_recover"), {
+    id: "uuid_param_recover",
+    request_id: "req_param_recover",
+    user_id: "user-a",
+    api_key_id: "key-a",
+    tenant_id: null,
+    provider: "video_grsai",
+    model: "minimax-h3",
+    upstream_task_id: null,
+    status: "queued",
+    prompt: "cheap-clip",
+    resolution: "480p",
+    duration: 1,
+    reserved_credits: 1250,
+    final_credits: 0,
+    refunded_credits: 0,
+    billing_status: "reserved",
+    result_url: null,
+    upstream_status: null,
+    upstream_usage: null,
+    needs_reconcile: false,
+    reconcile_delta: null,
+    error_code: null,
+    error_message: null,
+    submission_started_at: null,
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  });
+
+  // Matching params → recover submit with persisted 480p/1s.
+  const recovered = await createVideoTask({
+    input: {
+      model: "minimax-h3",
+      prompt: "cheap-clip",
+      resolution: "480p",
+      duration: 1,
+    },
+    requestId: "req_param_recover",
+    userId: "user-a",
+    apiKeyId: "key-a",
+  });
+  assert(
+    recovered.upstreamCalled &&
+      submittedDuration === 1 &&
+      submittedResolution === "480p" &&
+      mem.getTask("user-a", "req_param_recover")?.reserved_credits === 1250,
+    "Codex P1a: recovery submits persisted params"
+  );
+
+  // Different params on a fresh abandoned reservation → reject mismatch.
+  const now2 = new Date().toISOString();
+  mem.balances.set("user-a", 100_000 - 1250);
+  mem.tasks.set(taskKey("user-a", "req_param_mismatch"), {
+    id: "uuid_param_mismatch",
+    request_id: "req_param_mismatch",
+    user_id: "user-a",
+    api_key_id: "key-a",
+    tenant_id: null,
+    provider: "video_grsai",
+    model: "minimax-h3",
+    upstream_task_id: null,
+    status: "queued",
+    prompt: "cheap-clip",
+    resolution: "480p",
+    duration: 1,
+    reserved_credits: 1250,
+    final_credits: 0,
+    refunded_credits: 0,
+    billing_status: "reserved",
+    result_url: null,
+    upstream_status: null,
+    upstream_usage: null,
+    needs_reconcile: false,
+    reconcile_delta: null,
+    error_code: null,
+    error_message: null,
+    submission_started_at: null,
+    created_at: now2,
+    updated_at: now2,
+    completed_at: null,
+  });
+  let mismatch = false;
+  try {
+    await createVideoTask({
+      input: {
+        model: "minimax-h3",
+        prompt: "expensive-clip",
+        resolution: "1080p",
+        duration: 10,
+      },
+      requestId: "req_param_mismatch",
+      userId: "user-a",
+      apiKeyId: "key-a",
+    });
+  } catch (e) {
+    mismatch =
+      e instanceof ApiError && e.code === "video_request_id_params_mismatch";
+  }
+  assert(
+    mismatch &&
+      mem.getTask("user-a", "req_param_mismatch")?.upstream_task_id == null,
+    "Codex P1b: param mismatch on replay rejected"
+  );
+  __videoServiceTestSetDeps(null);
 }
 
 __videoServiceTestSetDeps(null);
