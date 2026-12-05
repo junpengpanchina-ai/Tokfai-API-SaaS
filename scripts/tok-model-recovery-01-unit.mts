@@ -16,6 +16,7 @@ import {
   isModelCallable,
   isPublicCatalogModel,
   pageModels,
+  postgrestIlikeOr,
   runBulkAction,
   runIdempotentBulk,
   selectRecoverySnapshot,
@@ -303,10 +304,21 @@ assert.deepEqual(
 );
 assert.equal(
   selectRecoverySnapshot([
-    { action: "models.restore", previous: null },
-    { action: "models.archive", previous: publishedFlags },
+    { action: "models.restore", status: "succeeded", previous: null },
+    { action: "models.archive", status: "succeeded", previous: publishedFlags },
   ]),
   null
+);
+assert.deepEqual(
+  selectRecoverySnapshot([
+    { action: "models.restore", status: "failed", previous: null },
+    { action: "models.archive", status: "succeeded", previous: publishedFlags },
+  ]),
+  publishedFlags
+);
+assert.equal(
+  postgrestIlikeOr(["id", "display_name", "provider"], "gpt-5.4"),
+  'id.ilike."%gpt-5.4%",display_name.ilike."%gpt-5.4%",provider.ilike."%gpt-5.4%"'
 );
 
 const lifecycle = memoryRepo();

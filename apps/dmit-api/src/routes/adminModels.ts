@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import {
   adminModelQueryRange,
+  postgrestIlikeOr,
   publicationBlockReason,
   sanitizeSearch,
   deriveBulkAuditKey,
@@ -516,12 +517,11 @@ export async function listAdminModelsPage(query: {
     request = request.eq("enabled", false);
   }
 
-  const search = sanitizeSearch(query.search);
-  if (search) {
-    request = request.or(
-      `id.ilike.%${search}%,display_name.ilike.%${search}%,provider.ilike.%${search}%`
-    );
-  }
+  const search = postgrestIlikeOr(
+    ["id", "display_name", "provider"],
+    sanitizeSearch(query.search)
+  );
+  if (search) request = request.or(search);
 
   const { data, error, count } = await request
     .order("sort_order", { ascending: true })
@@ -552,7 +552,7 @@ export async function loadModelFlagSnapshot(
 ): Promise<FlagSnapshot | null> {
   const { data, error } = await supabase()
     .from("admin_audit_logs")
-    .select("action, result_payload")
+    .select("action, status, result_payload")
     .eq("resource_type", ADMIN_MODEL_RESOURCE_TYPE)
     .eq("resource_id", id)
     .in("action", [
@@ -566,12 +566,15 @@ export async function loadModelFlagSnapshot(
 
   if (error || !data) return null;
   return selectRecoverySnapshot(
-    (data as Array<{ action?: string; result_payload?: { previous?: FlagSnapshot } }>).map(
-      (row) => ({
-        action: row.action ?? "",
-        previous: row.result_payload?.previous ?? null,
-      })
-    )
+    (data as Array<{
+      action?: string;
+      status?: string;
+      result_payload?: { previous?: FlagSnapshot };
+    }>).map((row) => ({
+      action: row.action ?? "",
+      status: row.status ?? null,
+      previous: row.result_payload?.previous ?? null,
+    }))
   );
 }
 

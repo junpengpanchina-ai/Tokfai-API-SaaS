@@ -69,9 +69,14 @@ export function shouldStoreRecoverySnapshot(action: string): boolean {
  * Publish and ordinary edits are not snapshot sources.
  */
 export function selectRecoverySnapshot(
-  eventsNewestFirst: Array<{ action: string; previous?: FlagSnapshot | null }>
+  eventsNewestFirst: Array<{
+    action: string;
+    status?: string | null;
+    previous?: FlagSnapshot | null;
+  }>
 ): FlagSnapshot | null {
   for (const event of eventsNewestFirst) {
+    if (event.status === "failed") continue;
     if (event.action === "models.restore") return null;
     if (!shouldStoreRecoverySnapshot(event.action)) continue;
     const previous = event.previous;
@@ -382,7 +387,15 @@ export function clampPage(page: number | undefined): number {
 }
 
 export function sanitizeSearch(raw: string | undefined): string {
-  return (raw ?? "").replace(/[%_,()*\\]/g, "").trim().slice(0, 80);
+  return (raw ?? "").replace(/[%_,()*\\"]/g, "").trim().slice(0, 80);
+}
+
+/** Quote ilike values so dots in model ids stay inside the PostgREST filter. */
+export function postgrestIlikeOr(columns: string[], raw: string | undefined): string | null {
+  const term = sanitizeSearch(raw);
+  if (!term || columns.length === 0) return null;
+  const pattern = `"%${term}%"`;
+  return columns.map((column) => `${column}.ilike.${pattern}`).join(",");
 }
 
 function snapshotOf(model: RecoveryModel): FlagSnapshot {
