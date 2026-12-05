@@ -30,6 +30,8 @@ export type VideoUpstreamPollResult = {
 };
 
 export type VideoGrsaiAdapter = {
+  /** Throws before any reserve/submit when video upstream env is missing. */
+  assertConfigured?: () => void;
   submitTextToVideo: (args: {
     model: string;
     prompt: string;
@@ -221,6 +223,9 @@ export function createVideoGrsaiAdapter(
   overrides?: Partial<VideoGrsaiAdapter>
 ): VideoGrsaiAdapter {
   const real: VideoGrsaiAdapter = {
+    assertConfigured() {
+      assertVideoEnvConfigured();
+    },
     async submitTextToVideo(args) {
       const { base, apiKey } = assertVideoEnvConfigured();
       const url = `${base}/v1/api/generate`;

@@ -1367,6 +1367,203 @@ assert(
   __videoServiceTestSetDeps(null);
 }
 
+{
+  // Replay of a queued reservation must submit the persisted parameters,
+  // not a later body that would cost more than the reserve.
+  const mem = makeMemoryBilling();
+  const now = new Date().toISOString();
+  mem.balances.set("user-a", 100_000 - 1250);
+  mem.tasks.set(taskKey("user-a", "req_param_lock"), {
+    id: "uuid_param_lock",
+    request_id: "req_param_lock",
+    user_id: "user-a",
+    api_key_id: "key-a",
+    tenant_id: null,
+    provider: "video_grsai",
+    model: "minimax-h3",
+    upstream_task_id: null,
+    status: "queued",
+    prompt: "original ocean",
+    resolution: "480p",
+    duration: 1,
+    reserved_credits: 1250,
+    final_credits: 0,
+    refunded_credits: 0,
+    billing_status: "reserved",
+    result_url: null,
+    upstream_status: null,
+    upstream_usage: null,
+    needs_reconcile: false,
+    reconcile_delta: null,
+    error_code: null,
+    error_message: null,
+    submission_started_at: null,
+    created_at: now,
+    updated_at: now,
+    completed_at: null,
+  });
+  let captured: {
+    model: string;
+    prompt: string;
+    resolution: string;
+    duration: number;
+  } | null = null;
+  __videoServiceTestSetDeps({
+    ...mem.deps,
+    adapter: {
+      async submitTextToVideo(args) {
+        captured = {
+          model: args.model,
+          prompt: args.prompt,
+          resolution: args.resolution,
+          duration: args.duration,
+        };
+        return {
+          upstreamTaskId: "up_param_lock",
+          upstreamStatus: "processing",
+          raw: {},
+        };
+      },
+      async pollResult() {
+        return {
+          status: "processing" as const,
+          upstreamStatus: "processing",
+          resultUrl: null,
+          usage: null,
+          errorCode: null,
+          errorMessage: null,
+          raw: {},
+        };
+      },
+    },
+  });
+  const replay = await createVideoTask({
+    input: {
+      model: "minimax-h3",
+      prompt: "different expensive prompt",
+      resolution: "1080p",
+      duration: 10,
+    },
+    requestId: "req_param_lock",
+    userId: "user-a",
+    apiKeyId: "key-a",
+  });
+  assert(
+    captured?.prompt === "original ocean" &&
+      captured?.resolution === "480p" &&
+      captured?.duration === 1 &&
+      replay.response.prompt === "original ocean" &&
+      replay.response.duration === 1 &&
+      replay.response.resolution === "480p" &&
+      mem.balances.get("user-a") === 100_000 - 1250 &&
+      mem.stats().reserveCalls === 1,
+    "01B-14. queued retry submits persisted params, not a more expensive body"
+  );
+  __videoServiceTestSetDeps(null);
+}
+
+{
+  // Missing upstream env must fail before reserve.
+  const mem = makeMemoryBilling();
+  __videoServiceTestSetDeps({
+    ...mem.deps,
+    adapter: {
+      assertConfigured() {
+        throw new ApiError({
+          status: 503,
+          message: "Video upstream is not configured.",
+          code: "video_upstream_not_configured",
+          type: "server_error",
+        });
+      },
+      async submitTextToVideo() {
+        throw new Error("must not submit");
+      },
+      async pollResult() {
+        throw new Error("must not poll");
+      },
+    },
+  });
+  let blocked = false;
+  try {
+    await createVideoTask({
+      input: baseInput,
+      requestId: "req_no_env",
+      userId: "user-a",
+      apiKeyId: "key-a",
+    });
+  } catch (e) {
+    blocked =
+      e instanceof ApiError && e.code === "video_upstream_not_configured";
+  }
+  assert(
+    blocked &&
+      mem.stats().reserveCalls === 0 &&
+      mem.balances.get("user-a") === 100_000,
+    "01B-15. missing upstream config does not reserve credits"
+  );
+  __videoServiceTestSetDeps(null);
+}
+
+{
+  // If config is rejected only after submitting was claimed, release.
+  // Do not leave the task in pending_reconciliation.
+  const mem = makeMemoryBilling();
+  __videoServiceTestSetDeps({
+    ...mem.deps,
+    adapter: {
+      async submitTextToVideo() {
+        throw new ApiError({
+          status: 503,
+          message: "Video upstream is not configured.",
+          code: "video_upstream_not_configured",
+          type: "server_error",
+        });
+      },
+      async pollResult() {
+        throw new Error("must not poll");
+      },
+    },
+  });
+  let blocked = false;
+  try {
+    await createVideoTask({
+      input: { ...baseInput, duration: 1 },
+      requestId: "req_config_after_claim",
+      userId: "user-a",
+      apiKeyId: "key-a",
+    });
+  } catch (e) {
+    blocked =
+      e instanceof ApiError && e.code === "video_upstream_not_configured";
+  }
+  const task = mem.getTask("user-a", "req_config_after_claim");
+  assert(
+    blocked &&
+      task?.billing_status === "released" &&
+      task?.needs_reconcile === false &&
+      mem.stats().releaseCalls === 1 &&
+      mem.balances.get("user-a") === 100_000,
+    "01B-15b. pre-submit config error releases the reservation"
+  );
+
+  const replay = await createVideoTask({
+    input: { ...baseInput, duration: 1 },
+    requestId: "req_config_after_claim",
+    userId: "user-a",
+    apiKeyId: "key-a",
+  });
+  assert(
+    replay.idempotentReplay &&
+      !replay.upstreamCalled &&
+      replay.response.status === "failed" &&
+      replay.response.billing_status === "released" &&
+      mem.stats().releaseCalls === 1,
+    "01B-15c. config failure retry is not stuck in pending_reconciliation"
+  );
+  __videoServiceTestSetDeps(null);
+}
+
 // --- Route mount + chat isolation static checks -------------------------------
 
 {

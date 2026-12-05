@@ -23,6 +23,7 @@ import {
   type VideoGrsaiAdapter,
 } from "./videoGrsaiAdapter.js";
 import { computeReservedCredits } from "./validate.js";
+import { isVideoResolution } from "./videoPricing.js";
 import { buildPublicVideoTaskResponse } from "./publicResponse.js";
 import {
   VIDEO_PROVIDER_ID,
@@ -151,10 +152,52 @@ function neverEnteredSubmitting(task: VideoGenerationTaskRow): boolean {
 }
 
 function isAmbiguousSubmitting(task: VideoGenerationTaskRow): boolean {
-  return (
-    (task.status === "submitting" || Boolean(task.submission_started_at)) &&
-    !task.upstream_task_id
-  );
+  if (task.upstream_task_id) return false;
+  if (task.billing_status === "released" || task.billing_status === "settled") {
+    return false;
+  }
+  if (
+    task.status === "succeeded" ||
+    task.status === "failed" ||
+    task.status === "timeout"
+  ) {
+    return false;
+  }
+  return task.status === "submitting" || Boolean(task.submission_started_at);
+}
+
+function persistedSubmitArgs(task: VideoGenerationTaskRow): {
+  model: string;
+  prompt: string;
+  resolution: "480p" | "768p" | "1080p";
+  duration: number;
+  requestId: string;
+} {
+  const resolution = String(task.resolution);
+  if (!isVideoResolution(resolution)) {
+    throw new ApiError({
+      status: 500,
+      message: "Stored video task has an invalid resolution.",
+      code: "video_task_invalid",
+      type: "server_error",
+    });
+  }
+  const duration = Number(task.duration);
+  if (!Number.isInteger(duration) || duration < 1) {
+    throw new ApiError({
+      status: 500,
+      message: "Stored video task has an invalid duration.",
+      code: "video_task_invalid",
+      type: "server_error",
+    });
+  }
+  return {
+    model: task.model,
+    prompt: task.prompt,
+    resolution,
+    duration,
+    requestId: task.request_id,
+  };
 }
 
 async function saveUpstreamTaskIdWithRetry(args: {
@@ -203,7 +246,7 @@ async function saveUpstreamTaskIdWithRetry(args: {
       errorMessage:
         `Upstream accepted upstream_task_id=${upstreamTaskId} but saving it failed. Manual reconcile required.`,
     });
-  } catch (markErr) {
+  } catch {
     log.error("video_upstream_id_persist_reconcile_mark_failed_p0", {
       severity: "P0",
       request_id: task.request_id,
@@ -224,7 +267,6 @@ async function saveUpstreamTaskIdWithRetry(args: {
 
 async function submitUpstreamAndMarkProcessing(args: {
   deps: VideoServiceDeps;
-  input: VideoCreateInput;
   task: VideoGenerationTaskRow;
   idempotentReplay: boolean;
 }): Promise<{
@@ -232,7 +274,9 @@ async function submitUpstreamAndMarkProcessing(args: {
   idempotentReplay: boolean;
   upstreamCalled: boolean;
 }> {
-  const { deps, input, task, idempotentReplay } = args;
+  const { deps, task, idempotentReplay } = args;
+  // Always submit the reserved task, never a later retry body.
+  const submitArgs = persistedSubmitArgs(task);
 
   // Atomically claim queued → submitting before any upstream call.
   const claimed = await deps.markSubmitting({
@@ -256,13 +300,7 @@ async function submitUpstreamAndMarkProcessing(args: {
 
   let submit;
   try {
-    submit = await deps.adapter.submitTextToVideo({
-      model: input.model,
-      prompt: input.prompt,
-      resolution: input.resolution,
-      duration: input.duration,
-      requestId: task.request_id,
-    });
+    submit = await deps.adapter.submitTextToVideo(submitArgs);
   } catch (err) {
     const code =
       err instanceof ApiError ? err.code ?? "video_upstream_error" : "video_upstream_error";
@@ -270,6 +308,33 @@ async function submitUpstreamAndMarkProcessing(args: {
       err instanceof ApiError
         ? err.publicMessage ?? err.message
         : "Video upstream submit failed.";
+
+    // Local config rejection happens before any upstream HTTP call.
+    // Release the reservation so a later retry is not stuck reconciling.
+    if (code === "video_upstream_not_configured") {
+      await deps.release({
+        requestId: claimed.request_id,
+        userId: claimed.user_id,
+        status: "failed",
+        errorCode: code,
+        errorMessage: message,
+      });
+      log.warn("video_upstream_not_configured_released", {
+        request_id: claimed.request_id,
+        user_id: claimed.user_id,
+        task_id: claimed.id,
+        code,
+        billing_status: "released",
+      });
+      throw err instanceof ApiError
+        ? err
+        : new ApiError({
+            status: 503,
+            message: "Video upstream is not configured.",
+            code: "video_upstream_not_configured",
+            type: "server_error",
+          });
+    }
 
     // Already in submitting without upstream id → ambiguous. No refund.
     const reconciled = await deps.markNeedsReconcile({
@@ -328,6 +393,9 @@ export async function createVideoTask(args: {
   assertVideoCapabilityEnabled();
 
   const deps = activeDeps;
+  // Missing video env must fail before reserve. The real adapter throws
+  // video_upstream_not_configured; tests omit assertConfigured.
+  deps.adapter.assertConfigured?.();
   const reserved = computeReservedCredits(args.input);
   if (reserved <= 0) {
     throw new ApiError({
@@ -440,12 +508,11 @@ export async function createVideoTask(args: {
 
     // Still queued and never submitted — safe to retry submit once.
     if (neverEnteredSubmitting(task)) {
-      return submitUpstreamAndMarkProcessing({
-        deps,
-        input: args.input,
-        task,
-        idempotentReplay: true,
-      });
+  return submitUpstreamAndMarkProcessing({
+    deps,
+    task,
+    idempotentReplay: true,
+  });
     }
 
     return {
@@ -457,7 +524,6 @@ export async function createVideoTask(args: {
 
   return submitUpstreamAndMarkProcessing({
     deps,
-    input: args.input,
     task: reservedResult.task,
     idempotentReplay: false,
   });
