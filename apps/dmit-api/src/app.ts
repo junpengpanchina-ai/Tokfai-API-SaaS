@@ -20,6 +20,7 @@ import { responsesRoutes } from "./routes/responses.js";
 import { geminiRoutes } from "./routes/gemini.js";
 import { batchRoutes } from "./routes/batch.js";
 import { imageRoutes } from "./routes/images.js";
+import { videoRoutes } from "./routes/videos.js";
 import { visionRoutes } from "./routes/vision.js";
 import { audioRoutes } from "./routes/audio.js";
 import { adminRoutes } from "./routes/admin.js";
@@ -52,6 +53,7 @@ export function buildApp() {
   app.route("/", geminiRoutes);
   app.route("/", batchRoutes);
   app.route("/", imageRoutes);
+  app.route("/", videoRoutes);
   app.route("/", visionRoutes);
   app.route("/", audioRoutes);
   app.route("/admin/aviation", adminAviationRoutes);

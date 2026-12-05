@@ -11,7 +11,7 @@ export type CatalogSeedEntry = {
   model_type: "chat" | "image" | "video" | "other";
   status: CatalogSeedStatus;
   sort_order: number;
-  billing_type: "chat" | "image";
+  billing_type: "chat" | "image" | "video";
   input_credits_per_million_tokens: number;
   output_credits_per_million_tokens: number;
   image_credits_per_generation: number;
@@ -265,6 +265,19 @@ export const CATALOG_SEED_ENTRIES: CatalogSeedEntry[] = [
     output_credits_per_million_tokens: 0,
     image_credits_per_generation: 0,
   },
+  {
+    id: "minimax-h3",
+    display_name: "MiniMax H3",
+    model_type: "video",
+    // Gated off until real upstream probe; TOKFAI_VIDEO_MINIMAX_H3_ENABLED.
+    status: "coming_soon",
+    sort_order: 410,
+    // Per-second video rates live in videos/videoPricing.ts (TOK-VIDEO-01B).
+    billing_type: "video",
+    input_credits_per_million_tokens: 0,
+    output_credits_per_million_tokens: 0,
+    image_credits_per_generation: 0,
+  },
 ];
 
 export type SyncCatalogResult = {
@@ -293,6 +306,27 @@ function seedVisibility(status: CatalogSeedStatus): {
     pricing_enabled: false,
     pricing_visible: false,
   };
+}
+
+/**
+ * Catalog insert flags. minimax-h3 stays unpublished (enabled=false,
+ * visible=false) until a real upstream probe turns it on outside this PR.
+ */
+export function catalogInsertFlags(entry: CatalogSeedEntry): {
+  enabled: boolean;
+  visible: boolean;
+  pricing_enabled: boolean;
+  pricing_visible: boolean;
+} {
+  if (entry.id === "minimax-h3") {
+    return {
+      enabled: false,
+      visible: false,
+      pricing_enabled: false,
+      pricing_visible: false,
+    };
+  }
+  return seedVisibility(entry.status);
 }
 
 export async function syncCatalogModels(): Promise<SyncCatalogResult> {
@@ -332,7 +366,7 @@ export async function syncCatalogModels(): Promise<SyncCatalogResult> {
   const now = new Date().toISOString();
 
   for (const entry of CATALOG_SEED_ENTRIES) {
-    const flags = seedVisibility(entry.status);
+    const flags = catalogInsertFlags(entry);
     let modelInserted = false;
 
     if (!modelIds.has(entry.id)) {
