@@ -13,10 +13,14 @@ import { syncCatalogModelsAdmin } from "../catalog/seedModels.js";
 import {
   archiveAdminModel,
   createAdminModel,
-  listAdminModels,
+  listAdminModelsPage,
   restoreAdminModel,
   updateAdminModel,
 } from "./adminModels.js";
+import {
+  previewUpstreamCatalog,
+  runAdminModelBulk,
+} from "./adminModelRecovery.js";
 import {
   createAdminAnnouncement,
   listAdminAnnouncements,
@@ -220,6 +224,26 @@ function adminModelErrorMessage(code: string): string {
       return "Unknown field in request body.";
     case "missing_model_id":
       return "Model ID is required.";
+    case "pricing_required":
+      return "Set a positive price before publishing this model.";
+    case "invalid_bulk_action":
+      return "Unsupported bulk action.";
+    case "empty_bulk":
+      return "Choose at least one model.";
+    case "too_many_models":
+      return "At most 100 models can be processed at once.";
+    case "missing_snapshot":
+      return "No recovery snapshot is available for this model.";
+    case "idempotency_in_progress":
+      return "This bulk request is already in progress.";
+    case "bulk_audit_failed":
+      return "The bulk result could not be saved. Retry after the audit write succeeds.";
+    case "unsupported_provider":
+      return "Unsupported upstream provider.";
+    case "upstream_not_configured":
+      return "Upstream model preview is not configured.";
+    case "upstream_unavailable":
+      return "Upstream model preview failed. Existing models were not changed.";
     default:
       return code;
   }
@@ -1316,9 +1340,91 @@ protectedAdminRoutes.post("/recharge-plans/:id/restore", async (c) => {
   return c.json({ data: result.plan });
 });
 
+function parseOptionalBoolean(value: string | undefined): boolean | undefined {
+  if (value === "true" || value === "1") return true;
+  if (value === "false" || value === "0") return false;
+  return undefined;
+}
+
+async function respondModelBulk(
+  c: Context,
+  body: Record<string, unknown>,
+  action: string
+) {
+  const ids = Array.isArray(body.ids)
+    ? body.ids.filter((id): id is string => typeof id === "string")
+    : Array.isArray(body.models)
+      ? body.models
+          .map((row) =>
+            row && typeof row === "object" && "id" in row ? String((row as { id: unknown }).id) : ""
+          )
+          .filter(Boolean)
+      : [];
+  const ctx = adminModelWriteContext(c);
+  const bodyKey =
+    typeof body.idempotency_key === "string" ? body.idempotency_key.trim() : "";
+  const result = await runAdminModelBulk({
+    action,
+    ids,
+    models: Array.isArray(body.models)
+      ? (body.models.filter((row) => row && typeof row === "object") as Array<
+          Record<string, unknown>
+        >)
+      : [],
+    dryRun: body.dry_run === true,
+    idempotencyKey: bodyKey || ctx.idempotencyKey,
+    ctx,
+  });
+  if (!result.ok) {
+    return adminApiError(
+      c,
+      result.status,
+      adminModelErrorMessage(result.error),
+      result.error,
+      "validation_error"
+    );
+  }
+  return c.json({ data: result.result, idempotent_replay: result.replayed });
+}
+
 protectedAdminRoutes.get("/models", async (c) => {
-  const models = await listAdminModels();
-  return c.json({ data: models });
+  const page = await listAdminModelsPage({
+    page: Number(c.req.query("page") ?? "1"),
+    limit: Number(c.req.query("limit") ?? "50"),
+    search: c.req.query("search") || undefined,
+    model_type: c.req.query("model_type") || undefined,
+    provider: c.req.query("provider") || undefined,
+    status: c.req.query("status") || undefined,
+    enabled: parseOptionalBoolean(c.req.query("enabled")),
+    visible: parseOptionalBoolean(c.req.query("visible")),
+  });
+  return c.json(page);
+});
+
+protectedAdminRoutes.get("/models/upstream-preview", async (c) => {
+  const provider = (c.req.query("provider") ?? "grsai").trim() || "grsai";
+  const result = await previewUpstreamCatalog(provider);
+  if (!result.ok) {
+    return adminApiError(
+      c,
+      result.error === "unsupported_provider" ? 400 : 503,
+      adminModelErrorMessage(result.error),
+      result.error,
+      "server_error"
+    );
+  }
+  return c.json({ data: result });
+});
+
+protectedAdminRoutes.post("/models/bulk-import", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  return respondModelBulk(c, body, "import");
+});
+
+protectedAdminRoutes.post("/models/bulk-action", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const action = typeof body.action === "string" ? body.action : "";
+  return respondModelBulk(c, body, action);
 });
 
 protectedAdminRoutes.post("/models/sync-catalog", async (c) => {

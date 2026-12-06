@@ -59,6 +59,23 @@ export function ModelsClient({
 }) {
   const { t, locale } = useDashboardLabels();
   const zh = locale === "zh";
+  const liveIds =
+    modelsData.catalogSource === "api"
+      ? new Set(modelsData.rows.map((row) => row.id))
+      : null;
+  const groups = CONSUMER_MODEL_GROUPS.map((group) => ({
+    ...group,
+    models: liveIds
+      ? group.models.filter((model) => liveIds.has(model.id))
+      : group.models,
+  })).filter((group) => group.models.length > 0);
+  const knownIds = new Set(
+    CONSUMER_MODEL_GROUPS.flatMap((group) => group.models.map((model) => model.id))
+  );
+  const extraModels =
+    liveIds == null
+      ? []
+      : modelsData.rows.filter((row) => !knownIds.has(row.id));
 
   return (
     <div className="flex min-w-0 flex-col gap-6 overflow-x-hidden">
@@ -115,7 +132,7 @@ export function ModelsClient({
         </Card>
       </div>
 
-      {CONSUMER_MODEL_GROUPS.map((group) => (
+      {groups.map((group) => (
         <section key={group.id} className="space-y-3">
           <div>
             <h2 className="text-lg font-semibold tracking-tight">
@@ -136,6 +153,24 @@ export function ModelsClient({
           </div>
         </section>
       ))}
+
+      {extraModels.length > 0 ? (
+        <section className="space-y-3">
+          <h2 className="text-lg font-semibold tracking-tight">
+            {zh ? "已发布模型" : "Published models"}
+          </h2>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {extraModels.map((model) => (
+              <Card key={model.id}>
+                <CardHeader className="pb-2">
+                  <CardTitle className="font-mono text-sm">{model.id}</CardTitle>
+                  <CardDescription>{model.useCase}</CardDescription>
+                </CardHeader>
+              </Card>
+            ))}
+          </div>
+        </section>
+      ) : null}
     </div>
   );
 }

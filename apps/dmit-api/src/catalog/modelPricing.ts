@@ -1,3 +1,4 @@
+import { isModelCallable } from "./modelCatalogRecovery.js";
 import { log } from "../logger.js";
 import { supabase } from "../supabase.js";
 import { getModelConfig } from "../upstream/modelCatalog.js";
@@ -264,6 +265,7 @@ export async function listPublicModelPricing(): Promise<PublicModelPricingItem[]
     if (!(pricing.visible === true || pricing.billable === true)) continue;
 
     const billingType = resolveBillingType(pricing);
+    if (billingType === "image" && isUnavailableImageModel(row.id)) continue;
 
     items.push({
       model_id: row.id,
@@ -493,7 +495,9 @@ async function isModelAllowedFromDb(
       .maybeSingle(),
     supabase()
       .from("model_pricing")
-      .select("enabled, visible, billing_type, billing_mode, billable")
+      .select(
+        "enabled, visible, billing_type, billing_mode, billable, input_credits_per_million_tokens, output_credits_per_million_tokens, image_credits_per_generation, input_per_1k, output_per_1k"
+      )
       .eq("model_id", model)
       .maybeSingle(),
   ]);
@@ -515,27 +519,55 @@ async function isModelAllowedFromDb(
     billing_type: string | null;
     billing_mode: string | null;
     billable: boolean | null;
+    input_credits_per_million_tokens?: number | string | null;
+    output_credits_per_million_tokens?: number | string | null;
+    image_credits_per_generation?: number | string | null;
+    input_per_1k?: number | string | null;
+    output_per_1k?: number | string | null;
   };
 
   const pricingEnabled = pricing.enabled === true || pricing.billable === true;
-  // Catalog unlist (enabled=false or visible=false) must also block API calls.
-  const modelListed =
-    modelResult.data.enabled === true && modelResult.data.visible === true;
+  // visible=false still allows an enabled, priced model to be called.
+  // Public lists check visible separately.
+  const modelEnabled = modelResult.data.enabled === true;
   const resolvedType =
     pricing.billing_type === "image" || pricing.billing_mode === "per_image"
       ? "image"
       : "chat";
+  const modelType = modelResult.data.model_type;
+  const asNumber = (value: number | string | null | undefined): number => {
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string" && value.trim() !== "") {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+    return 0;
+  };
+  const inputCredits =
+    asNumber(pricing.input_credits_per_million_tokens) ||
+    asNumber(pricing.input_per_1k) * 1000;
+  const outputCredits =
+    asNumber(pricing.output_credits_per_million_tokens) ||
+    asNumber(pricing.output_per_1k) * 1000;
+  const imageCredits =
+    asNumber(pricing.image_credits_per_generation) ||
+    (resolvedType === "image" ? asNumber(pricing.input_per_1k) : 0);
+  const priceType = modelType === "image" || resolvedType === "image" ? "image" : "chat";
+  const callable = isModelCallable({
+    enabled: modelEnabled,
+    pricing_enabled: pricingEnabled,
+    model_type: priceType,
+    input_credits_per_million_tokens: inputCredits,
+    output_credits_per_million_tokens: outputCredits,
+    image_credits_per_generation: imageCredits,
+  });
 
   if (billingType === "image") {
-    const modelType = modelResult.data.model_type;
-    return (
-      modelListed &&
-      pricingEnabled &&
-      (modelType === "image" || resolvedType === "image")
-    );
+    return callable && (modelType === "image" || resolvedType === "image");
   }
 
-  return modelListed && pricingEnabled;
+  if (modelType === "image" || resolvedType === "image") return false;
+  return callable;
 }
 
 export type OpenAiModelListItem = {

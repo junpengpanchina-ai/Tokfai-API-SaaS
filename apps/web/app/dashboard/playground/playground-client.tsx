@@ -24,9 +24,10 @@ import {
   formatIntSafe,
 } from "./playground-display-helpers";
 import {
+  fetchPlaygroundModelIds,
   getChatModelById,
-  isAvailableChatModel,
-  PLAYGROUND_CHAT_MODEL_IDS,
+  PLAYGROUND_ROUTE_ALIASES,
+  reconcilePlaygroundModel,
 } from "./playground-model-options";
 import { usePlaygroundLabels } from "./use-playground-labels";
 import { formatPlaygroundLabel } from "./playground-labels";
@@ -59,10 +60,9 @@ import { resolvePlaygroundRiskMessage } from "@/lib/dashboard-safe/playground-er
 import { dashboardFormatBalanceCredits } from "@/lib/dashboard-safe/display-helpers";
 
 const DEFAULT_MODEL = TOKFAI_RECOMMENDED_MODEL;
-const MODEL_OPTIONS = PLAYGROUND_CHAT_MODEL_IDS;
 
 function resolveInitialModel(initialModel?: string): string {
-  if (initialModel && isAvailableChatModel(initialModel)) {
+  if (initialModel && /^[a-z0-9][a-z0-9._-]{1,63}$/.test(initialModel)) {
     return initialModel;
   }
   return DEFAULT_MODEL;
@@ -142,6 +142,23 @@ export function PlaygroundClient({
   );
 
   const [model, setModel] = useState(() => resolveInitialModel(initialModel));
+  const [modelOptions, setModelOptions] = useState<string[]>([
+    ...PLAYGROUND_ROUTE_ALIASES,
+  ]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchPlaygroundModelIds()
+      .then((ids) => {
+        if (cancelled || ids.length === 0) return;
+        setModelOptions(ids);
+        setModel((current) => reconcilePlaygroundModel(current, ids));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [prompt, setPrompt] = useState("");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<ChatCompletionResponse | null>(null);
@@ -161,6 +178,9 @@ export function PlaygroundClient({
     () => getChatModelById(model),
     [model]
   );
+  const shownModelOptions = modelOptions.includes(model)
+    ? modelOptions
+    : [model, ...modelOptions];
 
   async function prepareDefaultKey(forceCreate = false) {
     if (!accessToken || preparingKey) return;
@@ -393,7 +413,7 @@ export function PlaygroundClient({
               disabled={loading}
               className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {MODEL_OPTIONS.map((m) => {
+              {shownModelOptions.map((m) => {
                 const entry = getChatModelById(m);
                 const aliasLabel = isSmartModelAlias(m)
                   ? t(`dashboard.playground.smartAlias.${m}`)
