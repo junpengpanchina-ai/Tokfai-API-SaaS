@@ -214,6 +214,33 @@ export function adminModelQueryRange(
 const AUDIT_KEY_MAX = 128;
 
 /** Stable child audit key. Hashes only when the raw key exceeds 128 characters. */
+/** Body or header key wins. Unkeyed requests get a per-request nonce, not a shared action prefix. */
+export function childAuditBasis(requestKey: string | undefined, nonce: string): string {
+  const key = requestKey?.trim() ?? "";
+  if (key) return key;
+  const clean = nonce.trim();
+  if (!clean) throw new Error("missing_audit_nonce");
+  return `once-${clean}`;
+}
+
+/** Canonical million-token price, including legacy per-1k fields. Zero is a real value. */
+export function creditsFromPatch(
+  perMillion: unknown,
+  per1k: unknown,
+  existing: number | null | undefined
+): number {
+  if (typeof perMillion === "number" && Number.isFinite(perMillion)) return perMillion;
+  if (typeof per1k === "number" && Number.isFinite(per1k)) return per1k * 1000;
+  return existing ?? 0;
+}
+
+export function normalizeImportedModelType(value: unknown): RecoveryModelType {
+  if (value === "image" || value === "video" || value === "chat" || value === "other") {
+    return value;
+  }
+  return "chat";
+}
+
 export function deriveBulkAuditKey(args: {
   bulkKey: string;
   action: string;
@@ -417,7 +444,7 @@ function blankImport(input: {
     id: input.id,
     display_name: input.display_name?.trim() || input.id,
     provider: input.provider?.trim() || "grsai",
-    model_type: input.model_type === "image" ? "image" : "chat",
+    model_type: normalizeImportedModelType(input.model_type),
     enabled: false,
     visible: false,
     pricing_enabled: false,
@@ -685,24 +712,27 @@ export async function runIdempotentBulk(args: {
 > {
   if (args.ids.length > BULK_MAX_ITEMS) return { ok: false, error: "too_many_models" };
 
-  if (args.bulkKey) {
+  // Dry runs must not occupy the idempotency key. A later real request can still write.
+  const trackAudit = Boolean(args.bulkKey) && args.dryRun !== true;
+  if (trackAudit && args.bulkKey) {
     const existing = await args.audits.read(args.bulkKey);
     if (existing?.status === "succeeded" && existing.bulk) {
       return { ok: true, result: existing.bulk, replayed: true };
     }
-    const claim = await args.audits.claim({
-      key: args.bulkKey,
-      action: args.action === "import" ? "models.bulk_import" : "models.bulk_action",
-      resourceId: "bulk",
-      phase: "bulk",
-      status: "pending",
-    });
-    if (claim === "duplicate") {
-      const again = await args.audits.read(args.bulkKey);
-      if (again?.status === "succeeded" && again.bulk) {
-        return { ok: true, result: again.bulk, replayed: true };
+    if (!existing || existing.status === "failed") {
+      const claim = await args.audits.claim({
+        key: args.bulkKey,
+        action: args.action === "import" ? "models.bulk_import" : "models.bulk_action",
+        resourceId: "bulk",
+        phase: "bulk",
+        status: "pending",
+      });
+      if (claim === "duplicate") {
+        const again = await args.audits.read(args.bulkKey);
+        if (again?.status === "succeeded" && again.bulk) {
+          return { ok: true, result: again.bulk, replayed: true };
+        }
       }
-      return { ok: false, error: "idempotency_in_progress" };
     }
   }
 
@@ -715,7 +745,7 @@ export async function runIdempotentBulk(args: {
   });
   if ("error" in outcome) return { ok: false, error: outcome.error };
 
-  if (args.bulkKey) {
+  if (trackAudit && args.bulkKey) {
     const saved = await args.audits.complete(args.bulkKey, outcome);
     if (!saved) return { ok: false, error: "bulk_audit_failed" };
   }
@@ -771,12 +801,7 @@ export async function fetchUpstreamModelList(args: {
         ok: true,
         models: models.map((row) => ({
           id: typeof row.id === "string" ? row.id : "",
-          display_name:
-            typeof row.display_name === "string"
-              ? row.display_name
-              : typeof row.id === "string"
-                ? row.id
-                : null,
+          display_name: typeof row.display_name === "string" ? row.display_name : null,
           owned_by: typeof row.owned_by === "string" ? row.owned_by : null,
         })),
       };

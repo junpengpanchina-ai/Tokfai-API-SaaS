@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { env } from "../env.js";
 import {
   completeAdminAuditLog,
@@ -5,8 +7,10 @@ import {
 } from "../lib/adminAuditLog.js";
 import { supabase } from "../supabase.js";
 import {
+  childAuditBasis,
   classifyUpstreamModels,
   deriveBulkAuditKey,
+  normalizeImportedModelType,
   fetchUpstreamModelList,
   runIdempotentBulk,
   type BulkActionName,
@@ -67,7 +71,8 @@ function childWriteContext(
   modelId: string
 ): AdminModelWriteContext {
   if (!meta) return { ...ctx, idempotencyKey: "", auditKeys: undefined };
-  const bulkKey = ctx.idempotencyKey || `unkeyed-${meta.action}`;
+  const bulkKey = ctx.idempotencyKey.trim();
+  if (!bulkKey) throw new Error("missing_bulk_audit_basis");
   return {
     ...ctx,
     idempotencyKey: "",
@@ -249,7 +254,7 @@ export async function runAdminModelBulk(args: {
     id: String(row.id ?? ""),
     display_name: typeof row.display_name === "string" ? row.display_name : String(row.id ?? ""),
     provider: typeof row.provider === "string" ? row.provider : "grsai",
-    model_type: row.model_type === "image" ? "image" : "chat",
+    model_type: normalizeImportedModelType(row.model_type),
     enabled: false,
     visible: false,
     pricing_enabled: false,
@@ -268,7 +273,10 @@ export async function runAdminModelBulk(args: {
       ids: args.ids,
       drafts,
       dryRun: args.dryRun,
-      repo: recoveryRepo(args.ctx),
+      repo: recoveryRepo({
+        ...args.ctx,
+        idempotencyKey: childAuditBasis(args.idempotencyKey, randomUUID()),
+      }),
       audits: supabaseAuditStore(args.ctx),
     });
   } catch {

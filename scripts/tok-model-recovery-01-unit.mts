@@ -9,14 +9,18 @@ import { readFileSync } from "node:fs";
 import {
   adminModelQueryRange,
   classifyUpstreamModels,
+  childAuditBasis,
+  creditsFromPatch,
   deriveBulkAuditKey,
   fetchUpstreamModelList,
+  normalizeImportedModelType,
   getLastBulkMaxInflight,
   isCustomerCatalogModel,
   isModelCallable,
   isPublicCatalogModel,
   pageModels,
   postgrestIlikeOr,
+  publicationBlockReason,
   runBulkAction,
   runIdempotentBulk,
   selectRecoverySnapshot,
@@ -225,7 +229,8 @@ const bulk = await runBulkAction({
   repo: manyRepo,
 });
 assert.ok(!("error" in bulk));
-assert.ok(getLastBulkMaxInflight() <= BULK_MAX_CONCURRENCY);
+const bulkInflight = getLastBulkMaxInflight();
+assert.equal(bulkInflight, BULK_MAX_CONCURRENCY);
 assert.equal(manyRepo.rows.get("bulk-0")?.visible, false);
 assert.equal(manyRepo.rows.get("bulk-99")?.visible, false);
 
@@ -569,10 +574,116 @@ assert.ok(patchFn.includes("rollback"));
 assert.ok(patchFn.includes("pricingError"));
 assert.ok(patchFn.includes("enabled: rollback.enabled"));
 
+assert.equal(childAuditBasis("body-key-1", "nonce-a"), "body-key-1");
+assert.notEqual(childAuditBasis("", "nonce-a"), childAuditBasis("", "nonce-b"));
+assert.equal(creditsFromPatch(undefined, 0, 100), 0);
+assert.equal(creditsFromPatch(undefined, 1.5, 0), 1500);
+assert.equal(
+  publicationBlockReason({
+    enabled: true,
+    visible: true,
+    pricing_enabled: true,
+    model_type: "chat",
+    input_credits_per_million_tokens: creditsFromPatch(undefined, 0, 100),
+    output_credits_per_million_tokens: creditsFromPatch(undefined, 0, 80),
+    image_credits_per_generation: 0,
+  }),
+  "pricing_required"
+);
+assert.equal(
+  publicationBlockReason({
+    enabled: true,
+    visible: true,
+    pricing_enabled: true,
+    model_type: "chat",
+    input_credits_per_million_tokens: creditsFromPatch(undefined, 2, 0),
+    output_credits_per_million_tokens: creditsFromPatch(undefined, 3, 0),
+    image_credits_per_generation: 0,
+  }),
+  null
+);
+assert.equal(normalizeImportedModelType("video"), "video");
+assert.equal(normalizeImportedModelType("image"), "image");
+assert.equal(
+  classifyUpstreamModels(
+    [{ id: "same-chat" }],
+    [{ id: "same-chat", display_name: "Pretty Name" }]
+  ).find((row) => row.id === "same-chat")?.diff,
+  "existing"
+);
+
+const dryRepo = memoryRepo([
+  model({
+    id: "dry-chat",
+    enabled: true,
+    visible: true,
+    pricing_enabled: true,
+    pricing_visible: true,
+    input_credits_per_million_tokens: 4,
+    output_credits_per_million_tokens: 5,
+  }),
+]);
+const dryAudits = memoryAudits();
+const dryKey = "dry-then-real";
+const dryRun = await runIdempotentBulk({
+  bulkKey: dryKey,
+  action: "unlist",
+  ids: ["dry-chat"],
+  dryRun: true,
+  repo: dryRepo,
+  audits: dryAudits,
+});
+assert.equal(dryRun.ok, true);
+assert.equal(dryRepo.rows.get("dry-chat")?.visible, true);
+assert.equal(dryAudits.rows.has(dryKey), false);
+const realAfterDry = await runIdempotentBulk({
+  bulkKey: dryKey,
+  action: "unlist",
+  ids: ["dry-chat"],
+  repo: dryRepo,
+  audits: dryAudits,
+});
+assert.equal(realAfterDry.ok, true);
+if (!realAfterDry.ok) throw new Error("real after dry");
+assert.equal(realAfterDry.replayed, false);
+assert.equal(dryRepo.rows.get("dry-chat")?.visible, false);
+
+const pendingAudits = memoryAudits();
+pendingAudits.rows.set("pending-key", {
+  key: "pending-key",
+  action: "models.bulk_action",
+  resourceId: "bulk",
+  phase: "bulk",
+  status: "pending",
+});
+const pendingRepo = memoryRepo([
+  model({
+    id: "pending-chat",
+    enabled: true,
+    visible: true,
+    pricing_enabled: true,
+    pricing_visible: true,
+    input_credits_per_million_tokens: 4,
+    output_credits_per_million_tokens: 5,
+  }),
+]);
+const resumed = await runIdempotentBulk({
+  bulkKey: "pending-key",
+  action: "disable",
+  ids: ["pending-chat"],
+  repo: pendingRepo,
+  audits: pendingAudits,
+});
+assert.equal(resumed.ok, true);
+if (!resumed.ok) throw new Error("resume");
+assert.equal(resumed.replayed, false);
+assert.equal(pendingRepo.rows.get("pending-chat")?.enabled, false);
+assert.equal(pendingAudits.rows.get("pending-key")?.status, "succeeded");
+
 console.log("TOKFAI_TOK_MODEL_RECOVERY_01_UNIT_PASS");
 console.log(JSON.stringify({
   p95_ms: Number(p95.toFixed(3)),
   reads: samples.length,
-  max_inflight: getLastBulkMaxInflight(),
+  max_inflight: bulkInflight,
   catalog: catalog.length,
 }));

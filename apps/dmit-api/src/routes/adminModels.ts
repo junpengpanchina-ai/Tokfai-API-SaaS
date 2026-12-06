@@ -2,10 +2,11 @@ import { z } from "zod";
 
 import {
   adminModelQueryRange,
+  creditsFromPatch,
+  deriveBulkAuditKey,
   postgrestIlikeOr,
   publicationBlockReason,
   sanitizeSearch,
-  deriveBulkAuditKey,
   selectRecoverySnapshot,
   shouldStoreRecoverySnapshot,
   type FlagSnapshot,
@@ -656,26 +657,22 @@ function readInputCreditsPerMillion(
   input: Record<string, unknown>,
   fallback: number
 ): number {
-  if (typeof input.input_credits_per_million_tokens === "number") {
-    return input.input_credits_per_million_tokens;
-  }
-  if (typeof input.input_per_1k === "number") {
-    return input.input_per_1k * 1000;
-  }
-  return fallback;
+  return creditsFromPatch(
+    input.input_credits_per_million_tokens,
+    input.input_per_1k,
+    fallback
+  );
 }
 
 function readOutputCreditsPerMillion(
   input: Record<string, unknown>,
   fallback: number
 ): number {
-  if (typeof input.output_credits_per_million_tokens === "number") {
-    return input.output_credits_per_million_tokens;
-  }
-  if (typeof input.output_per_1k === "number") {
-    return input.output_per_1k * 1000;
-  }
-  return fallback;
+  return creditsFromPatch(
+    input.output_credits_per_million_tokens,
+    input.output_per_1k,
+    fallback
+  );
 }
 
 function readImageCreditsPerGeneration(
@@ -920,8 +917,9 @@ function statusToEnabledVisible(
     case "coming_soon":
       return { enabled: false, visible: true };
     case "hidden":
-    case "disabled":
       return { enabled: true, visible: false };
+    case "disabled":
+      return { enabled: false, visible: false };
     case "archived":
     default:
       return { enabled: false, visible: false };
@@ -1361,37 +1359,26 @@ export async function updateAdminModel(
     typeof parsed.model.visible === "boolean"
       ? parsed.model.visible
       : existing.visible === true;
-  const nextPricingEnabled =
-    typeof parsed.pricingRaw.pricing_enabled === "boolean"
-      ? parsed.pricingRaw.pricing_enabled
-      : typeof parsed.pricingRaw.enabled === "boolean"
-        ? parsed.pricingRaw.enabled
-        : typeof parsed.pricingRaw.billable === "boolean"
-          ? parsed.pricingRaw.billable
-          : existing.pricing_enabled === true;
-  const nextInput =
-    typeof parsed.pricingRaw.input_credits_per_million_tokens === "number"
-      ? parsed.pricingRaw.input_credits_per_million_tokens
-      : existing.input_credits_per_million_tokens;
-  const nextOutput =
-    typeof parsed.pricingRaw.output_credits_per_million_tokens === "number"
-      ? parsed.pricingRaw.output_credits_per_million_tokens
-      : existing.output_credits_per_million_tokens;
-  const nextImage =
-    typeof parsed.pricingRaw.image_credits_per_generation === "number"
-      ? parsed.pricingRaw.image_credits_per_generation
-      : existing.image_credits_per_generation;
+  const normalizedPricing = buildPricingUpsertFromPatch(
+    parsed.pricingRaw,
+    existing,
+    typeof parsed.model.model_type === "string"
+      ? parsed.model.model_type
+      : existing.model_type ?? undefined
+  );
   const publishBlock = publicationBlockReason({
     enabled: nextEnabled,
     visible: nextVisible,
-    pricing_enabled: nextPricingEnabled,
+    pricing_enabled: normalizedPricing.enabled,
     model_type:
-      typeof parsed.model.model_type === "string"
-        ? parsed.model.model_type
-        : existing.model_type,
-    input_credits_per_million_tokens: nextInput,
-    output_credits_per_million_tokens: nextOutput,
-    image_credits_per_generation: nextImage,
+      normalizedPricing.billing_type === "image"
+        ? "image"
+        : typeof parsed.model.model_type === "string"
+          ? parsed.model.model_type
+          : existing.model_type,
+    input_credits_per_million_tokens: normalizedPricing.input_credits_per_million_tokens,
+    output_credits_per_million_tokens: normalizedPricing.output_credits_per_million_tokens,
+    image_credits_per_generation: normalizedPricing.image_credits_per_generation,
   });
   if (publishBlock) {
     await auditAdminModelWrite(ctx, {
