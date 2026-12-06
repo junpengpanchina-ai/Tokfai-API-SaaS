@@ -867,6 +867,9 @@ export type UpstreamPreviewItem = {
   id: string;
   diff: "upstream_only" | "existing" | "changed" | "local_only" | "invalid";
   reason?: string;
+  display_name?: string | null;
+  owned_by?: string | null;
+  model_type?: "chat" | "image" | "video" | "other" | null;
 };
 
 export async function fetchUpstreamModelPreview(): Promise<{

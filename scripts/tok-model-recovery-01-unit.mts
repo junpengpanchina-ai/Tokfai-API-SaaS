@@ -24,6 +24,7 @@ import {
   fetchUpstreamModelList,
   normalizeAuditKey,
   normalizeImportedModelType,
+  normalizeUpstreamModelType,
   recoveryActionForFlagChange,
   getLastBulkMaxInflight,
   isCustomerCatalogModel,
@@ -97,17 +98,22 @@ const classified = classifyUpstreamModels(
     { id: "new-chat", display_name: "New Chat" },
     { id: "same-chat", display_name: "Same" },
     { id: "renamed-chat", display_name: "Remote Name" },
+    { id: "owner-change", owned_by: "other-provider" },
     { id: "Bad ID" },
   ],
   [
     { id: "same-chat", display_name: "Same" },
     { id: "renamed-chat", display_name: "Local Name" },
+    { id: "owner-change", provider: "grsai" },
     { id: "only-local", display_name: "Local" },
   ]
 );
 assert.equal(classified.find((row) => row.id === "new-chat")?.diff, "upstream_only");
+assert.equal(classified.find((row) => row.id === "new-chat")?.display_name, "New Chat");
+assert.equal(classified.find((row) => row.id === "new-chat")?.model_type, "other");
 assert.equal(classified.find((row) => row.id === "same-chat")?.diff, "existing");
 assert.equal(classified.find((row) => row.id === "renamed-chat")?.diff, "changed");
+assert.equal(classified.find((row) => row.id === "owner-change")?.reason, "provider");
 assert.equal(classified.find((row) => row.id === "only-local")?.diff, "local_only");
 assert.equal(classified.find((row) => row.diff === "invalid")?.reason, "invalid_model_id");
 
@@ -123,6 +129,37 @@ const failedFetch = await fetchUpstreamModelList({
 assert.equal(failedFetch.ok, false);
 assert.equal(JSON.stringify(failedFetch).includes("secret-grsai-key"), false);
 assert.equal(repo.writes, 0);
+
+const successfulFetch = await fetchUpstreamModelList({
+  baseUrl: "https://upstream.test/v1",
+  apiKey: "safe-test-key",
+  fetcher: async () =>
+    new Response(
+      JSON.stringify({
+        data: [
+          {
+            id: "remote-video",
+            display_name: "Remote Video",
+            owned_by: "grsai",
+            model_type: "video",
+          },
+          { id: "remote-unknown", type: "multimodal" },
+        ],
+      }),
+      { status: 200 }
+    ),
+});
+assert.equal(successfulFetch.ok, true);
+if (!successfulFetch.ok) throw new Error("upstream fetch fixture failed");
+assert.deepEqual(successfulFetch.models[0], {
+  id: "remote-video",
+  display_name: "Remote Video",
+  owned_by: "grsai",
+  model_type: "video",
+});
+assert.equal(successfulFetch.models[1]?.model_type, "other");
+assert.equal(normalizeUpstreamModelType("image"), "image");
+assert.equal(normalizeUpstreamModelType("unknown"), "other");
 
 const priced = model({
   id: "priced-chat",

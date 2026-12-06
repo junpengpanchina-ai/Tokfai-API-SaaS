@@ -110,7 +110,7 @@ export function recoveryRepo(ctx: AdminModelWriteContext): CatalogRecoveryRepo {
           id: model.id,
           display_name: model.display_name,
           provider: model.provider,
-          model_type: model.model_type === "other" ? "chat" : model.model_type,
+          model_type: model.model_type,
           enabled: false,
           visible: false,
           pricing_enabled: false,
