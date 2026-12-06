@@ -15,6 +15,8 @@ export const BULK_MAX_ITEMS = 100;
 export const BULK_BATCH_SIZE = 20;
 export const BULK_MAX_CONCURRENCY = 2;
 export const BULK_CLAIM_LEASE_MS = 120_000;
+/** Each recovery lookup reads one row. Callers issue two lookups, not a history window. */
+export const RECOVERY_SNAPSHOT_LOOKUP_LIMIT = 1;
 export const UPSTREAM_PREVIEW_TIMEOUT_MS = 10_000;
 export const ADMIN_MODELS_DEFAULT_LIMIT = 50;
 export const ADMIN_MODELS_MAX_LIMIT = 200;
@@ -149,6 +151,51 @@ export function recoveryActionForFlagChange(
  * Newest-first audit rows. A later restore consumes the snapshot.
  * Publish and ordinary edits are not snapshot sources.
  */
+export function completeFlagSnapshot(value: unknown): FlagSnapshot | null {
+  if (!value || typeof value !== "object") return null;
+  const row = value as Partial<FlagSnapshot>;
+  if (
+    typeof row.enabled !== "boolean" ||
+    typeof row.visible !== "boolean" ||
+    typeof row.pricing_enabled !== "boolean" ||
+    typeof row.pricing_visible !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    enabled: row.enabled,
+    visible: row.visible,
+    pricing_enabled: row.pricing_enabled,
+    pricing_visible: row.pricing_visible,
+  };
+}
+
+/**
+ * Compare the newest complete snapshot with the newest succeeded restore.
+ * Failed and pending restores do not consume the snapshot.
+ * A succeeded restore at the same time or later does.
+ */
+export function resolveBoundedRecoverySnapshot(args: {
+  snapshot: { createdAt: string; previous: unknown } | null;
+  restore: { createdAt: string; status?: string | null } | null;
+}): FlagSnapshot | null {
+  const previous = args.snapshot ? completeFlagSnapshot(args.snapshot.previous) : null;
+  if (!args.snapshot || !previous) return null;
+  const restore = args.restore;
+  if (restore && (restore.status ?? "succeeded") === "succeeded") {
+    const snapshotTime = Date.parse(args.snapshot.createdAt);
+    const restoreTime = Date.parse(restore.createdAt);
+    if (
+      Number.isFinite(snapshotTime) &&
+      Number.isFinite(restoreTime) &&
+      restoreTime >= snapshotTime
+    ) {
+      return null;
+    }
+  }
+  return previous;
+}
+
 export function selectRecoverySnapshot(
   eventsNewestFirst: Array<{
     action: string;

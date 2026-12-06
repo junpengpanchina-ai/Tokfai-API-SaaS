@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { AdminModelForm } from "@/components/admin/admin-model-form";
 import { AdminModelsSummary } from "@/components/admin-models-summary";
@@ -28,6 +28,7 @@ import {
   type AdminModelListItem,
   type UpstreamPreviewItem,
 } from "@/lib/admin/client";
+import { shouldApplyModelLoad } from "@/lib/admin/model-load-race";
 import {
   adminModelToFormValues,
   emptyAdminModelFormValues,
@@ -98,30 +99,48 @@ export function AdminModelsManagePanel() {
   const [previewPick, setPreviewPick] = useState<string[]>([]);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
+  const loadGeneration = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+
   const loadModels = useCallback(async () => {
+    const requestId = ++loadGeneration.current;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     setLoading(true);
     setLoadError(null);
     try {
-      const pageResult = await fetchAdminModels({
-        page,
-        limit: 50,
-        search,
-        model_type: typeFilter,
-        status: statusFilter,
-      });
+      const pageResult = await fetchAdminModels(
+        {
+          page,
+          limit: 50,
+          search,
+          model_type: typeFilter,
+          status: statusFilter,
+        },
+        { signal: controller.signal }
+      );
+      if (!shouldApplyModelLoad(loadGeneration.current, requestId)) return;
       setModels(pageResult.data);
       setPageCount(pageResult.pagination.page_count);
       setTotalModels(pageResult.pagination.total);
       setSelected([]);
     } catch (error) {
+      if (!shouldApplyModelLoad(loadGeneration.current, requestId)) return;
       setLoadError(formatModelError(error, t).message);
     } finally {
-      setLoading(false);
+      if (shouldApplyModelLoad(loadGeneration.current, requestId)) {
+        setLoading(false);
+      }
     }
   }, [page, search, statusFilter, t, typeFilter]);
 
   useEffect(() => {
     void loadModels();
+    return () => {
+      loadGeneration.current += 1;
+      loadAbortRef.current?.abort();
+    };
   }, [loadModels]);
 
   const summaryStats = useMemo(() => {

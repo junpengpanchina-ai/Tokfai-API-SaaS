@@ -7,9 +7,10 @@ import {
   planModelPatchAudits,
   postgrestIlikeOr,
   publicationBlockReason,
+  RECOVERY_SNAPSHOT_LOOKUP_LIMIT,
   recoveryActionForFlagChange,
+  resolveBoundedRecoverySnapshot,
   sanitizeSearch,
-  selectRecoverySnapshot,
   type FlagSnapshot,
 } from "../catalog/modelCatalogRecovery.js";
 import { ApiError } from "../errors.js";
@@ -552,32 +553,41 @@ export async function listAdminModelsPage(query: {
 export async function loadModelFlagSnapshot(
   id: string
 ): Promise<FlagSnapshot | null> {
-  const { data, error } = await supabase()
-    .from("admin_audit_logs")
-    .select("action, status, result_payload")
-    .eq("resource_type", ADMIN_MODEL_RESOURCE_TYPE)
-    .eq("resource_id", id)
-    .in("action", [
-      "models.unlist",
-      "models.disable",
-      "models.archive",
-      "models.restore",
-    ])
-    .order("created_at", { ascending: false })
-    .limit(20);
+  const lookup = () =>
+    supabase()
+      .from("admin_audit_logs")
+      .select("created_at, status, result_payload")
+      .eq("resource_type", ADMIN_MODEL_RESOURCE_TYPE)
+      .eq("resource_id", id)
+      .eq("status", "succeeded")
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(RECOVERY_SNAPSHOT_LOOKUP_LIMIT);
 
-  if (error || !data) return null;
-  return selectRecoverySnapshot(
-    (data as Array<{
-      action?: string;
-      status?: string;
-      result_payload?: { previous?: FlagSnapshot };
-    }>).map((row) => ({
-      action: row.action ?? "",
-      status: row.status ?? null,
-      previous: row.result_payload?.previous ?? null,
-    }))
-  );
+  const [snapshotResult, restoreResult] = await Promise.all([
+    lookup()
+      .in("action", ["models.unlist", "models.disable", "models.archive"])
+      .not("result_payload->previous", "is", null),
+    lookup().eq("action", "models.restore"),
+  ]);
+  if (snapshotResult.error || restoreResult.error) return null;
+
+  const snapshotRow = snapshotResult.data?.[0] as
+    | { created_at?: string; result_payload?: { previous?: unknown } }
+    | undefined;
+  const restoreRow = restoreResult.data?.[0] as
+    | { created_at?: string; status?: string }
+    | undefined;
+  if (!snapshotRow?.created_at) return null;
+  return resolveBoundedRecoverySnapshot({
+    snapshot: {
+      createdAt: snapshotRow.created_at,
+      previous: snapshotRow.result_payload?.previous ?? null,
+    },
+    restore: restoreRow?.created_at
+      ? { createdAt: restoreRow.created_at, status: restoreRow.status ?? "succeeded" }
+      : null,
+  });
 }
 
 function flagSnapshot(model: AdminModelListItem): FlagSnapshot {

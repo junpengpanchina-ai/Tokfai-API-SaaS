@@ -735,7 +735,8 @@ export type AdminModelListPage = {
 };
 
 export async function fetchAdminModels(
-  query: AdminModelListQuery = {}
+  query: AdminModelListQuery = {},
+  init?: { signal?: AbortSignal }
 ): Promise<AdminModelListPage> {
   const params = new URLSearchParams();
   params.set("page", String(query.page ?? 1));
@@ -748,7 +749,9 @@ export async function fetchAdminModels(
   if (typeof query.enabled === "boolean") params.set("enabled", String(query.enabled));
   if (typeof query.visible === "boolean") params.set("visible", String(query.visible));
   if (query.provider?.trim()) params.set("provider", query.provider.trim());
-  const res = await fetchAdminApi<AdminModelListPage>(`/admin/models?${params.toString()}`);
+  const res = await fetchAdminApi<AdminModelListPage>(`/admin/models?${params.toString()}`, {
+    signal: init?.signal,
+  });
   return {
     data: Array.isArray(res.data) ? res.data : [],
     pagination: res.pagination ?? {

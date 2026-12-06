@@ -10,6 +10,10 @@ import {
   playgroundModelsRequestUrl,
   reconcilePlaygroundModel,
 } from "../apps/web/app/dashboard/playground/playground-model-options.ts";
+import {
+  nextModelLoadRequestId,
+  shouldApplyModelLoad,
+} from "../apps/web/lib/admin/model-load-race.ts";
 import { isUnavailableImageModel } from "../apps/dmit-api/src/upstream/imageModelAliases.ts";
 import {
   adminModelQueryRange,
@@ -31,6 +35,9 @@ import {
   publicationBlockReason,
   runBulkAction,
   runIdempotentBulk,
+  RECOVERY_SNAPSHOT_LOOKUP_LIMIT,
+  completeFlagSnapshot,
+  resolveBoundedRecoverySnapshot,
   selectRecoverySnapshot,
   shouldStoreRecoverySnapshot,
   BULK_CLAIM_LEASE_MS,
@@ -1124,6 +1131,220 @@ const updateFn = updateSource.slice(
 assert.ok(updateFn.includes("planModelPatchAudits"));
 assert.equal(updateFn.includes("Object.keys(parsed.model).length > 0"), false);
 assert.ok(updateFn.includes('planned.resource === "pricing"'));
+
+const hiddenFlags = {
+  enabled: true,
+  visible: false,
+  pricing_enabled: true,
+  pricing_visible: true,
+};
+const archivedFlags = {
+  enabled: false,
+  visible: false,
+  pricing_enabled: false,
+  pricing_visible: false,
+};
+type AuditProbe = {
+  id: string;
+  createdAt: string;
+  action: string;
+  status: string;
+  previous: unknown;
+};
+function boundedRecoveryRead(rows: AuditProbe[]) {
+  const newest = (matches: AuditProbe[]) =>
+    [...matches].sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : b.id.localeCompare(a.id)))[
+      0
+    ] ?? null;
+  const succeeded = rows.filter((row) => row.status === "succeeded");
+  const snapshot = newest(
+    succeeded.filter(
+      (row) =>
+        (row.action === "models.unlist" ||
+          row.action === "models.disable" ||
+          row.action === "models.archive") &&
+        row.previous != null
+    )
+  );
+  const restore = newest(succeeded.filter((row) => row.action === "models.restore"));
+  return {
+    queries: 2,
+    limit: RECOVERY_SNAPSHOT_LOOKUP_LIMIT,
+    rowsRead: (snapshot ? 1 : 0) + (restore ? 1 : 0),
+    snapshot: resolveBoundedRecoverySnapshot({
+      snapshot: snapshot ? { createdAt: snapshot.createdAt, previous: snapshot.previous } : null,
+      restore: restore ? { createdAt: restore.createdAt, status: restore.status } : null,
+    }),
+  };
+}
+const noiseArchives = Array.from({ length: 25 }, (_, index) => ({
+  id: `noise-${index}`,
+  createdAt: `2026-02-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
+  action: "models.archive",
+  status: "succeeded",
+  previous: null,
+}));
+const failedRestores = Array.from({ length: 25 }, (_, index) => ({
+  id: `fail-${index}`,
+  createdAt: `2026-03-${String(index + 1).padStart(2, "0")}T00:00:00.000Z`,
+  action: "models.restore",
+  status: "failed",
+  previous: null,
+}));
+const pendingRestores = Array.from({ length: 25 }, (_, index) => ({
+  id: `pend-${index}`,
+  createdAt: `2026-04-${String((index % 28) + 1).padStart(2, "0")}T00:00:00.000Z`,
+  action: "models.restore",
+  status: "pending",
+  previous: null,
+}));
+const originalSnapshot: AuditProbe = {
+  id: "snap-1",
+  createdAt: "2026-01-01T00:00:00.000Z",
+  action: "models.archive",
+  status: "succeeded",
+  previous: hiddenFlags,
+};
+const afterNoise = boundedRecoveryRead([
+  ...noiseArchives,
+  ...failedRestores,
+  ...pendingRestores,
+  originalSnapshot,
+]);
+assert.equal(noiseArchives.length, 25);
+assert.equal(failedRestores.length, 25);
+assert.equal(afterNoise.queries, 2);
+assert.equal(afterNoise.limit, 1);
+assert.equal(afterNoise.rowsRead, 1);
+assert.ok(afterNoise.rowsRead < noiseArchives.length + failedRestores.length + 1);
+assert.deepEqual(afterNoise.snapshot, hiddenFlags);
+assert.equal(selectRecoverySnapshot(noiseArchives), null);
+assert.deepEqual(
+  resolveBoundedRecoverySnapshot({
+    snapshot: { createdAt: "2026-01-01T00:00:00.000Z", previous: hiddenFlags },
+    restore: { createdAt: "2026-01-02T00:00:00.000Z", status: "failed" },
+  }),
+  hiddenFlags
+);
+assert.deepEqual(
+  resolveBoundedRecoverySnapshot({
+    snapshot: { createdAt: "2026-01-01T00:00:00.000Z", previous: hiddenFlags },
+    restore: { createdAt: "2026-01-02T00:00:00.000Z", status: "pending" },
+  }),
+  hiddenFlags
+);
+assert.equal(
+  resolveBoundedRecoverySnapshot({
+    snapshot: { createdAt: "2026-01-01T00:00:00.000Z", previous: hiddenFlags },
+    restore: { createdAt: "2026-01-02T00:00:00.000Z", status: "succeeded" },
+  }),
+  null
+);
+assert.equal(
+  resolveBoundedRecoverySnapshot({
+    snapshot: { createdAt: "2026-01-02T00:00:00.000Z", previous: hiddenFlags },
+    restore: { createdAt: "2026-01-02T00:00:00.000Z", status: "succeeded" },
+  }),
+  null
+);
+assert.deepEqual(
+  resolveBoundedRecoverySnapshot({
+    snapshot: { createdAt: "2026-01-03T00:00:00.000Z", previous: archivedFlags },
+    restore: { createdAt: "2026-01-02T00:00:00.000Z", status: "succeeded" },
+  }),
+  archivedFlags
+);
+assert.equal(
+  resolveBoundedRecoverySnapshot({
+    snapshot: { createdAt: "2026-01-03T00:00:00.000Z", previous: { enabled: true } },
+    restore: null,
+  }),
+  null
+);
+assert.equal(completeFlagSnapshot({ enabled: true, visible: false }), null);
+assert.equal(RECOVERY_SNAPSHOT_LOOKUP_LIMIT, 1);
+const snapshotFn = updateSource.slice(
+  updateSource.indexOf("export async function loadModelFlagSnapshot"),
+  updateSource.indexOf("function flagSnapshot")
+);
+assert.equal(snapshotFn.includes(".limit(20)"), false);
+assert.equal(snapshotFn.includes("RECOVERY_SNAPSHOT_LOOKUP_LIMIT"), true);
+assert.equal(snapshotFn.includes("Promise.all"), true);
+assert.equal(snapshotFn.includes('.eq("status", "succeeded")'), true);
+assert.equal(snapshotFn.includes("models.restore"), true);
+assert.equal(snapshotFn.includes("result_payload->previous"), true);
+assert.equal((snapshotFn.match(/lookup\(\)/g) ?? []).length, 2);
+
+const generation = { current: 0 };
+const requestA = nextModelLoadRequestId(generation.current);
+generation.current = requestA;
+const requestB = nextModelLoadRequestId(generation.current);
+generation.current = requestB;
+type ModelLoadState = {
+  models: string;
+  pageCount: number;
+  total: number;
+  selected: string;
+  error: string | null;
+  loading: boolean;
+};
+let loadState: ModelLoadState = {
+  models: "",
+  pageCount: 0,
+  total: 0,
+  selected: "stale",
+  error: null,
+  loading: true,
+};
+function applyLoad(requestId: number, patch: Partial<ModelLoadState>) {
+  if (!shouldApplyModelLoad(generation.current, requestId)) return;
+  loadState = { ...loadState, ...patch };
+}
+applyLoad(requestB, {
+  models: "B",
+  pageCount: 2,
+  total: 60,
+  selected: "",
+  error: null,
+  loading: false,
+});
+assert.equal(loadState.models, "B");
+applyLoad(requestA, {
+  models: "A",
+  pageCount: 1,
+  total: 10,
+  selected: "a",
+  error: null,
+  loading: false,
+});
+assert.equal(loadState.models, "B");
+assert.equal(loadState.pageCount, 2);
+assert.equal(loadState.total, 60);
+assert.equal(loadState.selected, "");
+applyLoad(requestA, { error: "old failure", models: "A" });
+assert.equal(loadState.error, null);
+assert.equal(loadState.models, "B");
+loadState = { ...loadState, loading: true };
+applyLoad(requestA, { loading: false });
+assert.equal(loadState.loading, true);
+generation.current = nextModelLoadRequestId(generation.current);
+applyLoad(requestB, { models: "unmounted", loading: false, error: "gone" });
+assert.equal(loadState.models, "B");
+assert.equal(loadState.loading, true);
+assert.equal(loadState.error, null);
+
+const panelSource = readFileSync(
+  new URL("../apps/web/components/admin/admin-models-manage-panel.tsx", import.meta.url),
+  "utf8"
+);
+const loadFn = panelSource.slice(
+  panelSource.indexOf("const loadModels = useCallback"),
+  panelSource.indexOf("const summaryStats")
+);
+assert.equal(loadFn.includes("limit: 50"), true);
+assert.equal((loadFn.match(/shouldApplyModelLoad/g) ?? []).length, 3);
+assert.equal(loadFn.includes("loadGeneration.current"), true);
+assert.equal(panelSource.includes("loadGeneration.current += 1"), true);
 
 console.log("TOKFAI_TOK_MODEL_RECOVERY_01_UNIT_PASS");
 console.log(JSON.stringify({
