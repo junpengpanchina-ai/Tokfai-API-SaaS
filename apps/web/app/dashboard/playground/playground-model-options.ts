@@ -33,6 +33,15 @@ export async function fetchPlaygroundModelIds(): Promise<string[]> {
   ];
 }
 
+/** Keep the requested model only when it is one of the options the user can see. */
+export function reconcilePlaygroundModel(
+  selected: string,
+  options: readonly string[]
+): string {
+  if (options.includes(selected)) return selected;
+  return options[0] ?? selected;
+}
+
 export function getChatModelById(modelId: string): PlaygroundChatModelOption {
   return {
     id: modelId,

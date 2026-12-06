@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 
 import { readFileSync } from "node:fs";
 
+import { reconcilePlaygroundModel } from "../apps/web/app/dashboard/playground/playground-model-options.ts";
 import {
   adminModelQueryRange,
   classifyUpstreamModels,
@@ -852,6 +853,15 @@ assert.ok(!("error" in repeatRestore));
 assert.equal(repeatRepo.rows.get("repeat-chat")?.enabled, true);
 assert.equal(repeatRepo.rows.get("repeat-chat")?.visible, true);
 assert.equal(repeatRepo.rows.get("repeat-chat")?.pricing_visible, true);
+assert.equal(
+  reconcilePlaygroundModel("gpt-5.4", ["auto-fast", "auto-pro", "auto-cheap", "gpt-5"]),
+  "auto-fast"
+);
+assert.equal(
+  reconcilePlaygroundModel("gpt-5.4", ["auto-fast", "gpt-5.4"]),
+  "gpt-5.4"
+);
+assert.equal(reconcilePlaygroundModel("auto-pro", ["auto-fast", "auto-pro"]), "auto-pro");
 
 const longBulkKey = `idem-${"k".repeat(180)}`;
 assert.equal(normalizeAuditKey(longBulkKey).length <= 128, true);

@@ -27,6 +27,7 @@ import {
   fetchPlaygroundModelIds,
   getChatModelById,
   PLAYGROUND_ROUTE_ALIASES,
+  reconcilePlaygroundModel,
 } from "./playground-model-options";
 import { usePlaygroundLabels } from "./use-playground-labels";
 import { formatPlaygroundLabel } from "./playground-labels";
@@ -149,7 +150,9 @@ export function PlaygroundClient({
     let cancelled = false;
     void fetchPlaygroundModelIds()
       .then((ids) => {
-        if (!cancelled && ids.length > 0) setModelOptions(ids);
+        if (cancelled || ids.length === 0) return;
+        setModelOptions(ids);
+        setModel((current) => reconcilePlaygroundModel(current, ids));
       })
       .catch(() => undefined);
     return () => {
@@ -175,6 +178,9 @@ export function PlaygroundClient({
     () => getChatModelById(model),
     [model]
   );
+  const shownModelOptions = modelOptions.includes(model)
+    ? modelOptions
+    : [model, ...modelOptions];
 
   async function prepareDefaultKey(forceCreate = false) {
     if (!accessToken || preparingKey) return;
@@ -407,7 +413,7 @@ export function PlaygroundClient({
               disabled={loading}
               className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {modelOptions.map((m) => {
+              {shownModelOptions.map((m) => {
                 const entry = getChatModelById(m);
                 const aliasLabel = isSmartModelAlias(m)
                   ? t(`dashboard.playground.smartAlias.${m}`)
