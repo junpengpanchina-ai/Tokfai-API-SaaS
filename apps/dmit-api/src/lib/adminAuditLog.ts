@@ -88,8 +88,9 @@ export async function completeAdminAuditLog(args: {
   actorUserId: string;
   idempotencyKey: string;
   resultPayload: Record<string, unknown>;
+  claimToken?: string;
 }): Promise<boolean> {
-  const { error } = await supabase()
+  let query = supabase()
     .from("admin_audit_logs")
     .update({
       status: "succeeded",
@@ -98,14 +99,54 @@ export async function completeAdminAuditLog(args: {
     })
     .eq("actor_user_id", args.actorUserId)
     .eq("idempotency_key", args.idempotencyKey);
+  if (args.claimToken) {
+    query = query
+      .eq("status", "pending")
+      .filter("result_payload->>claim_token", "eq", args.claimToken);
+  }
+  const { data, error } = await query.select("id");
 
-  if (error) {
+  if (error || (args.claimToken && (!data || data.length !== 1))) {
     log.error("admin_audit_complete_failed", {
       code: "admin_audit_complete_failed",
-      message: error.message,
+      message: error?.message ?? "claim_token_mismatch",
       route: "audit:complete",
     });
     return false;
   }
+  return true;
+}
+
+/** Compare-and-swap a bulk claim. The filter is the previous token or timestamp. */
+export async function updateAdminAuditClaim(args: {
+  actorUserId: string;
+  idempotencyKey: string;
+  expectedStatus: "pending" | "failed";
+  expectedToken: string | null;
+  expectedClaimedAt: string | null;
+  nextStatus: "pending" | "failed";
+  nextPayload: Record<string, unknown>;
+}): Promise<boolean> {
+  let query = supabase()
+    .from("admin_audit_logs")
+    .update({
+      status: args.nextStatus,
+      result_payload: toJsonSafe(args.nextPayload),
+      completed_at: args.nextStatus === "failed" ? new Date().toISOString() : null,
+    })
+    .eq("actor_user_id", args.actorUserId)
+    .eq("idempotency_key", args.idempotencyKey)
+    .eq("status", args.expectedStatus);
+  if (args.expectedToken) {
+    query = query.filter("result_payload->>claim_token", "eq", args.expectedToken);
+  }
+  if (args.expectedClaimedAt) {
+    query = query.filter("result_payload->>claimed_at", "eq", args.expectedClaimedAt);
+  }
+  if (!args.expectedToken && !args.expectedClaimedAt) {
+    query = query.filter("result_payload->>claim_token", "is", "null");
+  }
+  const { data, error } = await query.select("id");
+  if (error || !data || data.length !== 1) return false;
   return true;
 }

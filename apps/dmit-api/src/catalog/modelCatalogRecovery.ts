@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 export const BULK_MAX_ITEMS = 100;
 export const BULK_BATCH_SIZE = 20;
 export const BULK_MAX_CONCURRENCY = 2;
+export const BULK_CLAIM_LEASE_MS = 120_000;
 export const UPSTREAM_PREVIEW_TIMEOUT_MS = 10_000;
 export const ADMIN_MODELS_DEFAULT_LIMIT = 50;
 export const ADMIN_MODELS_MAX_LIMIT = 200;
@@ -169,6 +170,17 @@ let lastBulkMaxInflight = 0;
 
 export function getLastBulkMaxInflight(): number {
   return lastBulkMaxInflight;
+}
+
+/** A pending claim with no timestamp, or one older than the lease, can be taken over. */
+export function claimIsStale(
+  claimedAt: string | null | undefined,
+  now = Date.now()
+): boolean {
+  if (!claimedAt) return true;
+  const time = Date.parse(claimedAt);
+  if (!Number.isFinite(time)) return true;
+  return now - time >= BULK_CLAIM_LEASE_MS;
 }
 
 export function isLegalModelId(id: string): boolean {
@@ -620,7 +632,8 @@ export async function runBulkAction(args: {
   drafts?: RecoveryModel[];
   dryRun?: boolean;
   repo: CatalogRecoveryRepo;
-}): Promise<BulkRunResult | { error: "too_many_models" }> {
+  beforeBatch?: () => Promise<boolean>;
+}): Promise<BulkRunResult | { error: "too_many_models" | "idempotency_lost" }> {
   if (args.ids.length > BULK_MAX_ITEMS) return { error: "too_many_models" };
   const dryRun = args.dryRun === true;
   const drafts = new Map((args.drafts ?? []).map((row) => [row.id, row]));
@@ -628,6 +641,9 @@ export async function runBulkAction(args: {
   lastBulkMaxInflight = 0;
 
   for (let offset = 0; offset < args.ids.length; offset += BULK_BATCH_SIZE) {
+    if (args.beforeBatch && !(await args.beforeBatch())) {
+      return { error: "idempotency_lost" };
+    }
     const batch = args.ids.slice(offset, offset + BULK_BATCH_SIZE);
     const batchResults = await mapLimited(batch, BULK_MAX_CONCURRENCY, (id, batchIndex) =>
       applyOne(
@@ -690,12 +706,20 @@ export type StoredBulkAudit = {
   modelId?: string;
   index?: number;
   bulk?: BulkRunResult;
+  claimToken?: string | null;
+  claimedAt?: string | null;
 };
 
+export type BulkAcquireResult =
+  | { state: "acquired"; token: string }
+  | { state: "replay"; bulk: BulkRunResult }
+  | { state: "busy" };
+
 export interface BulkAuditStore {
-  claim(record: StoredBulkAudit): Promise<"claimed" | "duplicate">;
-  read(key: string): Promise<StoredBulkAudit | null>;
-  complete(key: string, bulk: BulkRunResult): Promise<boolean>;
+  acquire(record: { key: string; action: string }): Promise<BulkAcquireResult>;
+  renew(key: string, token: string): Promise<boolean>;
+  complete(key: string, bulk: BulkRunResult, token: string): Promise<boolean>;
+  abandon(key: string, token: string): Promise<void>;
 }
 
 export async function runIdempotentBulk(args: {
@@ -714,40 +738,54 @@ export async function runIdempotentBulk(args: {
 
   // Dry runs must not occupy the idempotency key. A later real request can still write.
   const trackAudit = Boolean(args.bulkKey) && args.dryRun !== true;
+  let claimToken = "";
   if (trackAudit && args.bulkKey) {
-    const existing = await args.audits.read(args.bulkKey);
-    if (existing?.status === "succeeded" && existing.bulk) {
-      return { ok: true, result: existing.bulk, replayed: true };
+    const slot = await args.audits.acquire({
+      key: args.bulkKey,
+      action: args.action === "import" ? "models.bulk_import" : "models.bulk_action",
+    });
+    if (slot.state === "replay") {
+      return { ok: true, result: slot.bulk, replayed: true };
     }
-    if (!existing || existing.status === "failed") {
-      const claim = await args.audits.claim({
-        key: args.bulkKey,
-        action: args.action === "import" ? "models.bulk_import" : "models.bulk_action",
-        resourceId: "bulk",
-        phase: "bulk",
-        status: "pending",
-      });
-      if (claim === "duplicate") {
-        const again = await args.audits.read(args.bulkKey);
-        if (again?.status === "succeeded" && again.bulk) {
-          return { ok: true, result: again.bulk, replayed: true };
-        }
-      }
-    }
+    if (slot.state === "busy") return { ok: false, error: "idempotency_in_progress" };
+    claimToken = slot.token;
   }
 
-  const outcome = await runBulkAction({
-    action: args.action,
-    ids: args.ids,
-    drafts: args.drafts,
-    dryRun: args.dryRun,
-    repo: args.repo,
-  });
-  if ("error" in outcome) return { ok: false, error: outcome.error };
+  let outcome: BulkRunResult | { error: "too_many_models" | "idempotency_lost" };
+  try {
+    outcome = await runBulkAction({
+      action: args.action,
+      ids: args.ids,
+      drafts: args.drafts,
+      dryRun: args.dryRun,
+      repo: args.repo,
+      beforeBatch:
+        trackAudit && args.bulkKey
+          ? () => args.audits.renew(args.bulkKey, claimToken)
+          : undefined,
+    });
+  } catch (error) {
+    if (trackAudit && args.bulkKey && claimToken) {
+      await args.audits.abandon(args.bulkKey, claimToken);
+    }
+    throw error;
+  }
+  if ("error" in outcome) {
+    if (outcome.error === "idempotency_lost") {
+      return { ok: false, error: "idempotency_in_progress" };
+    }
+    if (trackAudit && args.bulkKey && claimToken) {
+      await args.audits.abandon(args.bulkKey, claimToken);
+    }
+    return { ok: false, error: outcome.error };
+  }
 
   if (trackAudit && args.bulkKey) {
-    const saved = await args.audits.complete(args.bulkKey, outcome);
-    if (!saved) return { ok: false, error: "bulk_audit_failed" };
+    const saved = await args.audits.complete(args.bulkKey, outcome, claimToken);
+    if (!saved) {
+      await args.audits.abandon(args.bulkKey, claimToken);
+      return { ok: false, error: "bulk_audit_failed" };
+    }
   }
   return { ok: true, result: outcome, replayed: false };
 }

@@ -4,10 +4,12 @@ import { env } from "../env.js";
 import {
   completeAdminAuditLog,
   recordAdminAuditLog,
+  updateAdminAuditClaim,
 } from "../lib/adminAuditLog.js";
 import { supabase } from "../supabase.js";
 import {
   childAuditBasis,
+  claimIsStale,
   classifyUpstreamModels,
   deriveBulkAuditKey,
   normalizeImportedModelType,
@@ -138,53 +140,129 @@ export function recoveryRepo(ctx: AdminModelWriteContext): CatalogRecoveryRepo {
   };
 }
 
-function supabaseAuditStore(ctx: AdminModelWriteContext): BulkAuditStore {
+function claimPayload(token: string): Record<string, unknown> {
   return {
-    async claim(record: StoredBulkAudit) {
-      const written = await recordAdminAuditLog({
-        actorUserId: ctx.adminUser.userId,
-        actorEmail: ctx.adminUser.email,
-        action: record.action,
-        resourceType: "models",
-        resourceId: record.resourceId,
-        requestPayload: { phase: record.phase, model_id: record.modelId ?? null },
-        status: record.status,
-        resultPayload: record.bulk ? { bulk: record.bulk } : { phase: record.phase },
-        ipAddress: ctx.ipAddress,
-        userAgent: ctx.userAgent,
-        idempotencyKey: record.key,
-      });
-      if (written.ok) return "claimed";
-      if (written.duplicate) return "duplicate";
-      throw new Error("bulk_audit_failed");
-    },
-    async read(key: string) {
-      const { data, error } = await supabase()
-        .from("admin_audit_logs")
-        .select("status, action, resource_id, result_payload")
-        .eq("actor_user_id", ctx.adminUser.userId)
-        .eq("idempotency_key", key)
-        .maybeSingle();
-      if (error || !data) return null;
-      const payload = data.result_payload as { bulk?: BulkRunResult } | null;
-      const status = data.status;
-      if (status !== "pending" && status !== "succeeded" && status !== "failed") {
-        return null;
+    phase: "bulk",
+    claim_token: token,
+    claimed_at: new Date().toISOString(),
+  };
+}
+
+function supabaseAuditStore(ctx: AdminModelWriteContext): BulkAuditStore {
+  async function readClaim(key: string): Promise<StoredBulkAudit | null> {
+    const { data, error } = await supabase()
+      .from("admin_audit_logs")
+      .select("status, action, resource_id, result_payload")
+      .eq("actor_user_id", ctx.adminUser.userId)
+      .eq("idempotency_key", key)
+      .maybeSingle();
+    if (error || !data) return null;
+    const payload = data.result_payload as {
+      bulk?: BulkRunResult;
+      claim_token?: string;
+      claimed_at?: string;
+    } | null;
+    const status = data.status;
+    if (status !== "pending" && status !== "succeeded" && status !== "failed") {
+      return null;
+    }
+    return {
+      key,
+      action: String(data.action),
+      resourceId: String(data.resource_id),
+      phase: "bulk",
+      status,
+      bulk: payload?.bulk,
+      claimToken: payload?.claim_token ?? null,
+      claimedAt: payload?.claimed_at ?? null,
+    };
+  }
+
+  async function takeover(existing: StoredBulkAudit, token: string): Promise<boolean> {
+    return updateAdminAuditClaim({
+      actorUserId: ctx.adminUser.userId,
+      idempotencyKey: existing.key,
+      expectedStatus: existing.status === "failed" ? "failed" : "pending",
+      expectedToken: existing.claimToken ?? null,
+      expectedClaimedAt: existing.claimedAt ?? null,
+      nextStatus: "pending",
+      nextPayload: claimPayload(token),
+    });
+  }
+
+  return {
+    async acquire(record) {
+      const token = randomUUID();
+      const existing = await readClaim(record.key);
+      if (existing?.status === "succeeded" && existing.bulk) {
+        return { state: "replay", bulk: existing.bulk };
       }
-      return {
-        key,
-        action: String(data.action),
-        resourceId: String(data.resource_id),
-        phase: "bulk",
-        status,
-        bulk: payload?.bulk,
-      };
+      if (existing?.status === "pending" && !claimIsStale(existing.claimedAt)) {
+        return { state: "busy" };
+      }
+      if (!existing) {
+        const written = await recordAdminAuditLog({
+          actorUserId: ctx.adminUser.userId,
+          actorEmail: ctx.adminUser.email,
+          action: record.action,
+          resourceType: "models",
+          resourceId: "bulk",
+          requestPayload: { phase: "bulk" },
+          status: "pending",
+          resultPayload: claimPayload(token),
+          ipAddress: ctx.ipAddress,
+          userAgent: ctx.userAgent,
+          idempotencyKey: record.key,
+        });
+        if (written.ok) return { state: "acquired", token };
+        if (!written.duplicate) throw new Error("bulk_audit_failed");
+        const again = await readClaim(record.key);
+        if (again?.status === "succeeded" && again.bulk) {
+          return { state: "replay", bulk: again.bulk };
+        }
+        if (!again || (again.status === "pending" && !claimIsStale(again.claimedAt))) {
+          return { state: "busy" };
+        }
+        const took = await takeover(again, token);
+        return took ? { state: "acquired", token } : { state: "busy" };
+      }
+      const took = await takeover(existing, token);
+      return took ? { state: "acquired", token } : { state: "busy" };
     },
-    async complete(key: string, bulk: BulkRunResult) {
+    async renew(key, token) {
+      return updateAdminAuditClaim({
+        actorUserId: ctx.adminUser.userId,
+        idempotencyKey: key,
+        expectedStatus: "pending",
+        expectedToken: token,
+        expectedClaimedAt: null,
+        nextStatus: "pending",
+        nextPayload: claimPayload(token),
+      });
+    },
+    async complete(key, bulk, token) {
       return completeAdminAuditLog({
         actorUserId: ctx.adminUser.userId,
         idempotencyKey: key,
-        resultPayload: { bulk },
+        claimToken: token,
+        resultPayload: { bulk, claim_token: token },
+      });
+    },
+    async abandon(key, token) {
+      const current = await readClaim(key);
+      await updateAdminAuditClaim({
+        actorUserId: ctx.adminUser.userId,
+        idempotencyKey: key,
+        expectedStatus: "pending",
+        expectedToken: token,
+        expectedClaimedAt: current?.claimedAt ?? null,
+        nextStatus: "failed",
+        nextPayload: {
+          phase: "bulk",
+          claim_token: token,
+          claimed_at: current?.claimedAt ?? new Date().toISOString(),
+          abandoned: true,
+        },
       });
     },
   };

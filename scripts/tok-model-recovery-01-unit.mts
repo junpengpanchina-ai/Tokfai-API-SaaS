@@ -25,7 +25,9 @@ import {
   runIdempotentBulk,
   selectRecoverySnapshot,
   shouldStoreRecoverySnapshot,
+  BULK_CLAIM_LEASE_MS,
   BULK_MAX_CONCURRENCY,
+  claimIsStale,
   BULK_MAX_ITEMS,
   BULK_BATCH_SIZE,
   type BulkAuditStore,
@@ -392,8 +394,12 @@ assert.equal(restoredRow.pricing_enabled, true);
 assert.equal(restoredRow.pricing_visible, true);
 assert.equal(restoredRow.snapshot, null);
 
-function memoryAudits(): BulkAuditStore & { rows: Map<string, StoredBulkAudit> } {
+function memoryAudits(): BulkAuditStore & {
+  rows: Map<string, StoredBulkAudit>;
+  claim(record: StoredBulkAudit): Promise<"claimed" | "duplicate">;
+} {
   const rows = new Map<string, StoredBulkAudit>();
+  let tokens = 0;
   return {
     rows,
     async claim(record) {
@@ -404,15 +410,58 @@ function memoryAudits(): BulkAuditStore & { rows: Map<string, StoredBulkAudit> }
       rows.set(record.key, { ...record });
       return "claimed";
     },
-    async read(key) {
-      return rows.get(key) ?? null;
+    async acquire(record) {
+      const existing = rows.get(record.key);
+      if (existing?.status === "succeeded" && existing.bulk) {
+        return { state: "replay", bulk: existing.bulk };
+      }
+      if (existing?.status === "pending" && !claimIsStale(existing.claimedAt)) {
+        return { state: "busy" };
+      }
+      const token = `claim-${tokens += 1}`;
+      const claimedAt = new Date().toISOString();
+      if (!existing) {
+        rows.set(record.key, {
+          key: record.key,
+          action: record.action,
+          resourceId: "bulk",
+          phase: "bulk",
+          status: "pending",
+          claimToken: token,
+          claimedAt,
+        });
+        return { state: "acquired", token };
+      }
+      if (
+        existing.claimToken &&
+        existing.claimedAt &&
+        existing.claimToken === token
+      ) {
+        return { state: "busy" };
+      }
+      existing.status = "pending";
+      existing.claimToken = token;
+      existing.claimedAt = claimedAt;
+      existing.bulk = undefined;
+      return { state: "acquired", token };
     },
-    async complete(key, bulk) {
+    async renew(key, token) {
       const row = rows.get(key);
-      if (!row) return false;
+      if (!row || row.status !== "pending" || row.claimToken !== token) return false;
+      row.claimedAt = new Date().toISOString();
+      return true;
+    },
+    async complete(key, bulk, token) {
+      const row = rows.get(key);
+      if (!row || row.status !== "pending" || row.claimToken !== token) return false;
       row.status = "succeeded";
       row.bulk = bulk;
       return true;
+    },
+    async abandon(key, token) {
+      const row = rows.get(key);
+      if (!row || row.status !== "pending" || row.claimToken !== token) return;
+      row.status = "failed";
     },
   };
 }
@@ -655,6 +704,8 @@ pendingAudits.rows.set("pending-key", {
   resourceId: "bulk",
   phase: "bulk",
   status: "pending",
+  claimToken: "live-owner",
+  claimedAt: new Date().toISOString(),
 });
 const pendingRepo = memoryRepo([
   model({
@@ -667,18 +718,71 @@ const pendingRepo = memoryRepo([
     output_credits_per_million_tokens: 5,
   }),
 ]);
-const resumed = await runIdempotentBulk({
+const busy = await runIdempotentBulk({
   bulkKey: "pending-key",
   action: "disable",
   ids: ["pending-chat"],
   repo: pendingRepo,
   audits: pendingAudits,
 });
+assert.equal(busy.ok, false);
+if (busy.ok) throw new Error("busy");
+assert.equal(busy.error, "idempotency_in_progress");
+assert.equal(pendingRepo.rows.get("pending-chat")?.enabled, true);
+
+pendingAudits.rows.set("stale-key", {
+  key: "stale-key",
+  action: "models.bulk_action",
+  resourceId: "bulk",
+  phase: "bulk",
+  status: "pending",
+  claimToken: "dead-owner",
+  claimedAt: new Date(Date.now() - BULK_CLAIM_LEASE_MS - 1000).toISOString(),
+});
+const staleRepo = memoryRepo([
+  model({
+    id: "stale-chat",
+    enabled: true,
+    visible: true,
+    pricing_enabled: true,
+    pricing_visible: true,
+    input_credits_per_million_tokens: 4,
+    output_credits_per_million_tokens: 5,
+  }),
+]);
+let staleWrites = 0;
+const originalSave = staleRepo.save.bind(staleRepo);
+staleRepo.save = async (row, meta) => {
+  staleWrites += 1;
+  if (staleWrites === 1) {
+    const overlapping = await runIdempotentBulk({
+      bulkKey: "stale-key",
+      action: "disable",
+      ids: ["stale-chat"],
+      repo: staleRepo,
+      audits: pendingAudits,
+    });
+    assert.equal(overlapping.ok, false);
+    if (overlapping.ok) throw new Error("overlap");
+    assert.equal(overlapping.error, "idempotency_in_progress");
+  }
+  await originalSave(row, meta);
+};
+const resumed = await runIdempotentBulk({
+  bulkKey: "stale-key",
+  action: "disable",
+  ids: ["stale-chat"],
+  repo: staleRepo,
+  audits: pendingAudits,
+});
 assert.equal(resumed.ok, true);
 if (!resumed.ok) throw new Error("resume");
 assert.equal(resumed.replayed, false);
-assert.equal(pendingRepo.rows.get("pending-chat")?.enabled, false);
-assert.equal(pendingAudits.rows.get("pending-key")?.status, "succeeded");
+assert.equal(staleWrites, 1);
+assert.equal(staleRepo.rows.get("stale-chat")?.enabled, false);
+assert.equal(pendingAudits.rows.get("stale-key")?.status, "succeeded");
+assert.equal(claimIsStale(new Date(Date.now() - BULK_CLAIM_LEASE_MS - 1).toISOString()), true);
+assert.equal(claimIsStale(new Date().toISOString()), false);
 
 console.log("TOKFAI_TOK_MODEL_RECOVERY_01_UNIT_PASS");
 console.log(JSON.stringify({
