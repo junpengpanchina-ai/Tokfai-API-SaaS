@@ -65,6 +65,60 @@ export function shouldStoreRecoverySnapshot(action: string): boolean {
   return (RECOVERY_SNAPSHOT_ACTIONS as readonly string[]).includes(action);
 }
 
+export type PlannedPatchAudit = {
+  action: string;
+  resource: "model" | "pricing";
+  changedFields: string[];
+  previous: FlagSnapshot | null;
+};
+
+/**
+ * Recovery audits are model-resource rows. A pricing-only flag change still
+ * writes one, because restore reads previous from that row. Numeric price
+ * edits stay on the pricing audit and carry no snapshot.
+ */
+export function planModelPatchAudits(args: {
+  action: string;
+  flagChange: string | null;
+  modelFields: string[];
+  pricingFields: string[];
+  pricingChanged: boolean;
+  previous: FlagSnapshot;
+  next: FlagSnapshot;
+}): PlannedPatchAudit[] {
+  const audits: PlannedPatchAudit[] = [];
+  const storeSnapshot = Boolean(
+    args.flagChange && shouldStoreRecoverySnapshot(args.flagChange)
+  );
+  const pricingFlagFields: string[] = [];
+  if (args.previous.pricing_enabled !== args.next.pricing_enabled) {
+    pricingFlagFields.push("pricing_enabled");
+  }
+  if (args.previous.pricing_visible !== args.next.pricing_visible) {
+    pricingFlagFields.push("pricing_visible");
+  }
+  if (storeSnapshot || args.modelFields.length > 0) {
+    const changedFields = storeSnapshot
+      ? [...args.modelFields, ...pricingFlagFields.filter((field) => !args.modelFields.includes(field))]
+      : args.modelFields;
+    audits.push({
+      action: args.action,
+      resource: "model",
+      changedFields,
+      previous: storeSnapshot ? args.previous : null,
+    });
+  }
+  if (args.pricingChanged) {
+    audits.push({
+      action: "model_pricing.update",
+      resource: "pricing",
+      changedFields: args.pricingFields,
+      previous: null,
+    });
+  }
+  return audits;
+}
+
 /**
  * A form save has no recovery_action. Snapshot only when flags turn off.
  * Metadata and price-only edits, publish, and restore return null.

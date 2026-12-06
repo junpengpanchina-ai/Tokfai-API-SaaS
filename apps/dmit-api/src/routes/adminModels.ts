@@ -4,12 +4,12 @@ import {
   adminModelQueryRange,
   creditsFromPatch,
   deriveBulkAuditKey,
+  planModelPatchAudits,
   postgrestIlikeOr,
   publicationBlockReason,
   recoveryActionForFlagChange,
   sanitizeSearch,
   selectRecoverySnapshot,
-  shouldStoreRecoverySnapshot,
   type FlagSnapshot,
 } from "../catalog/modelCatalogRecovery.js";
 import { ApiError } from "../errors.js";
@@ -1419,31 +1419,43 @@ export async function updateAdminModel(
     return { ok: false, status: 404, error: "model_not_found" };
   }
 
-  if (Object.keys(parsed.model).length > 0) {
+  const previousFlags = flagSnapshot(existing);
+  const plannedAudits = planModelPatchAudits({
+    action,
+    flagChange,
+    modelFields: Object.keys(parsed.model),
+    pricingFields: Object.keys(parsed.pricing),
+    pricingChanged,
+    previous: previousFlags,
+    next: {
+      enabled: nextEnabled,
+      visible: nextVisible,
+      pricing_enabled: normalizedPricing.enabled,
+      pricing_visible: normalizedPricing.visible,
+    },
+  });
+  for (const planned of plannedAudits) {
+    if (planned.resource === "pricing") {
+      await auditAdminModelWrite(ctx, {
+        action: planned.action,
+        resourceType: ADMIN_PRICING_RESOURCE_TYPE,
+        resourceId: id,
+        requestPayload: parsed.pricingRaw,
+        status: "succeeded",
+        modelId: id,
+        changedFields: planned.changedFields,
+      });
+      continue;
+    }
     await auditAdminModelWrite(ctx, {
-      action,
+      action: planned.action,
       resourceId: id,
       requestPayload: body,
       status: "succeeded",
       modelId: id,
       modelStatus: model.status,
-      changedFields: Object.keys(parsed.model),
-      extra:
-        flagChange && shouldStoreRecoverySnapshot(flagChange)
-          ? { previous: flagSnapshot(existing) }
-          : undefined,
-    });
-  }
-
-  if (pricingChanged) {
-    await auditAdminModelWrite(ctx, {
-      action: "model_pricing.update",
-      resourceType: ADMIN_PRICING_RESOURCE_TYPE,
-      resourceId: id,
-      requestPayload: parsed.pricingRaw,
-      status: "succeeded",
-      modelId: id,
-      changedFields: Object.keys(parsed.pricing),
+      changedFields: planned.changedFields,
+      extra: planned.previous ? { previous: planned.previous } : undefined,
     });
   }
 

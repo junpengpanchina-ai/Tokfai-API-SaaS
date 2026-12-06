@@ -22,6 +22,7 @@ import {
   isModelCallable,
   isPublicCatalogModel,
   pageModels,
+  planModelPatchAudits,
   postgrestIlikeOr,
   publicationBlockReason,
   runBulkAction,
@@ -916,6 +917,151 @@ assert.equal(longReplay.ok, true);
 if (!longReplay.ok) throw new Error("long replay");
 assert.equal(longReplay.replayed, true);
 assert.equal(longRepo.writes, longWrites);
+
+const hiddenPriced = {
+  enabled: true,
+  visible: false,
+  pricing_enabled: true,
+  pricing_visible: false,
+};
+const pricingDisabled = { ...hiddenPriced, pricing_enabled: false };
+assert.equal(recoveryActionForFlagChange(hiddenPriced, pricingDisabled), "models.disable");
+const disableAudits = planModelPatchAudits({
+  action: "models.disable",
+  flagChange: "models.disable",
+  modelFields: [],
+  pricingFields: ["enabled"],
+  pricingChanged: true,
+  previous: hiddenPriced,
+  next: pricingDisabled,
+});
+assert.equal(disableAudits.length, 2);
+assert.equal(disableAudits[0]?.resource, "model");
+assert.equal(disableAudits[0]?.action, "models.disable");
+assert.deepEqual(disableAudits[0]?.changedFields, ["pricing_enabled"]);
+assert.deepEqual(disableAudits[0]?.previous, hiddenPriced);
+assert.equal(disableAudits[1]?.resource, "pricing");
+assert.equal(disableAudits[1]?.previous, null);
+assert.deepEqual(
+  selectRecoverySnapshot([
+    {
+      action: disableAudits[0]!.action,
+      status: "succeeded",
+      previous: disableAudits[0]!.previous,
+    },
+  ]),
+  hiddenPriced
+);
+
+const listedFlags = {
+  enabled: true,
+  visible: true,
+  pricing_enabled: true,
+  pricing_visible: true,
+};
+const unlistedPricing = { ...listedFlags, pricing_visible: false };
+assert.equal(recoveryActionForFlagChange(listedFlags, unlistedPricing), "models.unlist");
+const unlistAudits = planModelPatchAudits({
+  action: "models.unlist",
+  flagChange: "models.unlist",
+  modelFields: [],
+  pricingFields: ["visible"],
+  pricingChanged: true,
+  previous: listedFlags,
+  next: unlistedPricing,
+});
+assert.equal(unlistAudits[0]?.action, "models.unlist");
+assert.deepEqual(unlistAudits[0]?.changedFields, ["pricing_visible"]);
+assert.deepEqual(unlistAudits[0]?.previous, listedFlags);
+
+const priceOnly = planModelPatchAudits({
+  action: "models.update",
+  flagChange: null,
+  modelFields: [],
+  pricingFields: ["input_credits_per_million_tokens", "output_credits_per_million_tokens"],
+  pricingChanged: true,
+  previous: listedFlags,
+  next: listedFlags,
+});
+assert.equal(priceOnly.length, 1);
+assert.equal(priceOnly[0]?.resource, "pricing");
+assert.equal(priceOnly[0]?.previous, null);
+for (const fields of [["display_name"], ["provider"], ["sort_order"]]) {
+  const ordinary = planModelPatchAudits({
+    action: "models.update",
+    flagChange: null,
+    modelFields: fields,
+    pricingFields: [],
+    pricingChanged: false,
+    previous: listedFlags,
+    next: listedFlags,
+  });
+  assert.equal(ordinary.length, 1);
+  assert.equal(ordinary[0]?.previous, null);
+  assert.equal(shouldStoreRecoverySnapshot(ordinary[0]!.action), false);
+}
+
+const mixed = planModelPatchAudits({
+  action: "models.unlist",
+  flagChange: "models.unlist",
+  modelFields: ["visible"],
+  pricingFields: ["visible"],
+  pricingChanged: true,
+  previous: listedFlags,
+  next: { ...listedFlags, visible: false, pricing_visible: false },
+});
+assert.deepEqual(
+  mixed.map((row) => row.resource),
+  ["model", "pricing"]
+);
+const mixedKeys = {
+  model: deriveBulkAuditKey({
+    bulkKey: "patch-both",
+    action: "unlist",
+    modelId: "live-chat",
+    index: 0,
+    phase: "model",
+  }),
+  pricing: deriveBulkAuditKey({
+    bulkKey: "patch-both",
+    action: "unlist",
+    modelId: "live-chat",
+    index: 0,
+    phase: "pricing",
+  }),
+};
+assert.notEqual(mixedKeys.model, mixedKeys.pricing);
+assert.equal(
+  mixed[0]!.resource === "pricing" ? mixedKeys.pricing : mixedKeys.model,
+  mixedKeys.model
+);
+assert.equal(
+  mixed[1]!.resource === "pricing" ? mixedKeys.pricing : mixedKeys.model,
+  mixedKeys.pricing
+);
+assert.deepEqual(
+  selectRecoverySnapshot([
+    { action: "models.restore", status: "failed", previous: null },
+    {
+      action: mixed[0]!.action,
+      status: "succeeded",
+      previous: mixed[0]!.previous,
+    },
+  ]),
+  listedFlags
+);
+
+const updateSource = readFileSync(
+  new URL("../apps/dmit-api/src/routes/adminModels.ts", import.meta.url),
+  "utf8"
+);
+const updateFn = updateSource.slice(
+  updateSource.indexOf("export async function updateAdminModel"),
+  updateSource.indexOf("export async function patchAdminModel")
+);
+assert.ok(updateFn.includes("planModelPatchAudits"));
+assert.equal(updateFn.includes("Object.keys(parsed.model).length > 0"), false);
+assert.ok(updateFn.includes('planned.resource === "pricing"'));
 
 console.log("TOKFAI_TOK_MODEL_RECOVERY_01_UNIT_PASS");
 console.log(JSON.stringify({
