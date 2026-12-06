@@ -34,6 +34,7 @@ export type UpstreamModelIdentity = {
   id: string;
   display_name?: string | null;
   owned_by?: string | null;
+  model_type?: RecoveryModelType | null;
 };
 
 export type LocalModelIdentity = {
@@ -46,6 +47,9 @@ export type ClassifiedUpstreamModel = {
   id: string;
   diff: UpstreamDiffClass;
   reason?: string;
+  display_name?: string | null;
+  owned_by?: string | null;
+  model_type?: RecoveryModelType | null;
 };
 
 export type RecoveryModelType = "chat" | "image" | "video" | "other";
@@ -387,6 +391,17 @@ export function normalizeImportedModelType(value: unknown): RecoveryModelType {
   return "chat";
 }
 
+/**
+ * Upstream type is informational until an admin adds pricing and publishes.
+ * Unknown or missing values must not silently become billable Chat models.
+ */
+export function normalizeUpstreamModelType(value: unknown): RecoveryModelType {
+  if (value === "image" || value === "video" || value === "chat") {
+    return value;
+  }
+  return "other";
+}
+
 export function deriveBulkAuditKey(args: {
   bulkKey: string;
   action: string;
@@ -469,27 +484,49 @@ export function classifyUpstreamModels(
 
   for (const item of upstream) {
     const id = item.id?.trim() ?? "";
+    const metadata = {
+      display_name: item.display_name ?? null,
+      owned_by: item.owned_by ?? null,
+      model_type: item.model_type ?? "other",
+    };
     if (!isLegalModelId(id)) {
       rows.push({
         id: id || "(empty)",
         diff: "invalid",
         reason: "invalid_model_id",
+        ...metadata,
       });
       continue;
     }
     seenUpstream.add(id);
     const current = localById.get(id);
     if (!current) {
-      rows.push({ id, diff: "upstream_only" });
+      rows.push({ id, diff: "upstream_only", ...metadata });
       continue;
     }
-    const upstreamName = (item.display_name ?? item.owned_by ?? "").trim();
-    const localName = (current.display_name ?? current.provider ?? "").trim();
+    const upstreamName = (item.display_name ?? "").trim();
+    const localName = (current.display_name ?? "").trim();
     if (upstreamName && localName && upstreamName !== localName) {
-      rows.push({ id, diff: "changed", reason: "display_name" });
+      rows.push({
+        id,
+        diff: "changed",
+        reason: "display_name",
+        ...metadata,
+      });
       continue;
     }
-    rows.push({ id, diff: "existing" });
+    const upstreamOwner = (item.owned_by ?? "").trim();
+    const localProvider = (current.provider ?? "").trim();
+    if (upstreamOwner && localProvider && upstreamOwner !== localProvider) {
+      rows.push({
+        id,
+        diff: "changed",
+        reason: "provider",
+        ...metadata,
+      });
+      continue;
+    }
+    rows.push({ id, diff: "existing", ...metadata });
   }
 
   for (const row of local) {
@@ -983,6 +1020,13 @@ export async function fetchUpstreamModelList(args: {
           id: typeof row.id === "string" ? row.id : "",
           display_name: typeof row.display_name === "string" ? row.display_name : null,
           owned_by: typeof row.owned_by === "string" ? row.owned_by : null,
+          model_type: normalizeUpstreamModelType(
+            typeof row.model_type === "string"
+              ? row.model_type
+              : typeof row.type === "string"
+                ? row.type
+                : undefined
+          ),
         })),
       };
     } catch (error) {

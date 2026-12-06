@@ -96,6 +96,9 @@ export function AdminModelsManagePanel() {
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
   const [bulkRunning, setBulkRunning] = useState(false);
   const [previewItems, setPreviewItems] = useState<UpstreamPreviewItem[]>([]);
+  const [previewCounts, setPreviewCounts] = useState<Record<string, number> | null>(
+    null
+  );
   const [previewPick, setPreviewPick] = useState<string[]>([]);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
@@ -188,9 +191,11 @@ export function AdminModelsManagePanel() {
     try {
       const preview = await fetchUpstreamModelPreview();
       setPreviewItems(preview.items);
+      setPreviewCounts(preview.counts);
       setPreviewPick([]);
     } catch (error) {
       setPreviewItems([]);
+      setPreviewCounts(null);
       setPreviewError(formatModelError(error, t).message);
     }
   }
@@ -207,15 +212,25 @@ export function AdminModelsManagePanel() {
       const result = await bulkAdminModelAction({
         action: "import",
         ids: previewPick,
-        models: previewPick.map((id) => ({ id, provider: "grsai" })),
+        models: previewPick.map((id) => {
+          const item = previewItems.find((candidate) => candidate.id === id);
+          return {
+            id,
+            display_name: item?.display_name?.trim() || id,
+            model_type: item?.model_type ?? "other",
+            provider: "grsai",
+          };
+        }),
         idempotency_key:
           typeof crypto !== "undefined" && "randomUUID" in crypto
             ? crypto.randomUUID()
             : `import-${Date.now()}`,
       });
-      setBulkMessage(formatBulkMessage(result));
+      const message = formatBulkMessage(result);
+      setBulkMessage(message);
       setPreviewPick([]);
-      await loadModels();
+      await Promise.all([loadModels(), loadPreview()]);
+      setBulkMessage(message);
     } catch (error) {
       setBulkMessage(formatModelError(error, t).message);
     } finally {
@@ -521,17 +536,53 @@ export function AdminModelsManagePanel() {
           </div>
           {bulkMessage ? <p className="text-sm text-muted-foreground">{bulkMessage}</p> : null}
           {previewError ? <p className="text-sm text-destructive">{previewError}</p> : null}
+          {previewCounts ? (
+            <div className="flex flex-wrap gap-2 text-xs">
+              <Badge variant="secondary">上游新增 {previewCounts.upstream_only ?? 0}</Badge>
+              <Badge variant="outline">已存在 {previewCounts.existing ?? 0}</Badge>
+              <Badge variant="warning">资料变化 {previewCounts.changed ?? 0}</Badge>
+              <Badge variant="outline">本地独有 {previewCounts.local_only ?? 0}</Badge>
+              <Badge variant="destructive">非法 ID {previewCounts.invalid ?? 0}</Badge>
+            </div>
+          ) : null}
           {previewItems.some((item) => item.diff === "upstream_only") ? (
             <div className="flex flex-col gap-2">
               <p className="text-sm text-muted-foreground">
-                只导入勾选的新模型。导入后保持关闭，不能一键全部公开。
+                只导入勾选的新模型。最多 100 个；导入后保持关闭、无价格，不能一键全部公开。
               </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={bulkRunning}
+                  onClick={() =>
+                    setPreviewPick(
+                      previewItems
+                        .filter((item) => item.diff === "upstream_only")
+                        .slice(0, 100)
+                        .map((item) => item.id)
+                    )
+                  }
+                >
+                  全选新模型（最多 100）
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={bulkRunning || previewPick.length === 0}
+                  onClick={() => setPreviewPick([])}
+                >
+                  清空选择
+                </Button>
+              </div>
               <div className="max-h-40 overflow-auto rounded border p-2">
                 {previewItems
                   .filter((item) => item.diff === "upstream_only")
                   .slice(0, 100)
                   .map((item) => (
-                    <label key={item.id} className="flex items-center gap-2 py-1 font-mono text-xs">
+                    <label key={item.id} className="flex items-center gap-2 py-1 text-xs">
                       <input
                         type="checkbox"
                         checked={previewPick.includes(item.id)}
@@ -543,7 +594,13 @@ export function AdminModelsManagePanel() {
                           )
                         }
                       />
-                      {item.id}
+                      <span className="font-mono">{item.id}</span>
+                      <span className="text-muted-foreground">
+                        {item.display_name && item.display_name !== item.id
+                          ? item.display_name
+                          : ""}
+                      </span>
+                      <Badge variant="outline">{item.model_type ?? "other"}</Badge>
                     </label>
                   ))}
               </div>
