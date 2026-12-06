@@ -887,6 +887,98 @@ export async function fetchAdminPricing(): Promise<AdminPricingRow[]> {
   return Array.isArray(res.data) ? res.data : [];
 }
 
+export type AdminMarginComponent = {
+  key: "input" | "output" | "cached" | "image" | "video";
+  unit: "rmb_per_million_tokens" | "rmb_per_generation" | "rmb_per_second" | "unspecified";
+  retail_rmb: number | null;
+  cost_rmb: number | null;
+  margin_rmb: number | null;
+  margin_rate: number | null;
+  cost_pending: boolean;
+  price_missing: boolean;
+  zero_price: boolean;
+  negative: boolean;
+  unit_mismatch: boolean;
+};
+
+export type AdminMarginQuote = {
+  model_id: string;
+  display_name: string | null;
+  model_type: string | null;
+  family: "chat" | "image" | "video" | "unclassified";
+  unclassified: boolean;
+  cost_effective_from: string | null;
+  cost_source: "manual" | "invoice" | "provider_statement" | null;
+  components: AdminMarginComponent[];
+};
+
+export type AdminMarginPurchase = {
+  id: string;
+  provider: "grsai";
+  paid_rmb: number;
+  upstream_credits: number;
+  payment_fee_rmb: number;
+  fx_loss_rmb: number;
+  total_cost_rmb: number;
+  unit_credit_cost_rmb: number;
+  purchased_at: string;
+  note: string | null;
+  voucher_ref: string | null;
+  created_at: string;
+};
+
+export type AdminMarginDashboard = {
+  summary: {
+    provider: "grsai";
+    cumulative_purchase_rmb: number;
+    weighted_unit_cost_rmb: number | null;
+    models_with_cost: number;
+    models_cost_pending: number;
+    negative_margin_models: number;
+    economics_scope: "unit";
+    revenue_rmb: null;
+  };
+  purchases: AdminMarginPurchase[];
+  quotes: AdminMarginQuote[];
+};
+
+export async function fetchAdminMargin(): Promise<AdminMarginDashboard> {
+  const res = await fetchAdminApi<{ data: AdminMarginDashboard }>("/admin/margin");
+  return res.data;
+}
+
+export async function createAdminMarginPurchase(
+  body: {
+    paid_rmb: number;
+    upstream_credits: number;
+    payment_fee_rmb: number;
+    fx_loss_rmb: number;
+    purchased_at: string;
+    note?: string;
+    voucher_ref?: string;
+  },
+  idempotencyKey: string
+): Promise<AdminMarginPurchase> {
+  const res = await fetchAdminApi<{ data: AdminMarginPurchase }>("/admin/margin/purchases", {
+    method: "POST",
+    json: { ...body, provider: "grsai" },
+    idempotencyKey,
+  });
+  return res.data;
+}
+
+export async function createAdminMarginCost(
+  body: Record<string, unknown>,
+  idempotencyKey: string
+): Promise<unknown> {
+  const res = await fetchAdminApi<{ data: unknown }>("/admin/margin/costs", {
+    method: "POST",
+    json: body,
+    idempotencyKey,
+  });
+  return res.data;
+}
+
 export async function updateAdminPricing(
   modelId: string,
   body: AdminPricingUpdateBody

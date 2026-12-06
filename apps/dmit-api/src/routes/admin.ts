@@ -44,6 +44,11 @@ import {
 import { getAdminSettings, updateAdminSettings } from "./adminSettings.js";
 import { listAdminPricing, updateAdminPricing } from "./adminPricing.js";
 import {
+  createAdminMarginCost,
+  createAdminMarginPurchase,
+  getAdminMarginDashboard,
+} from "./adminMargin.js";
+import {
   listAdminCreditOrders,
   parseAdminCreditOrdersQuery,
 } from "./adminCreditOrders.js";
@@ -1001,6 +1006,59 @@ protectedAdminRoutes.patch("/channels/:id", async (c) => {
 protectedAdminRoutes.get("/pricing", async (c) => {
   const pricing = await listAdminPricing();
   return c.json({ data: pricing });
+});
+
+function marginErrorStatus(error: string): 400 | 404 | 500 {
+  if (error === "model_not_found") return 404;
+  if (error === "audit_failed" || error === "margin_read_failed" || error === "margin_write_failed") {
+    return 500;
+  }
+  return 400;
+}
+
+protectedAdminRoutes.get("/margin", async (c) => {
+  try {
+    const data = await getAdminMarginDashboard();
+    return c.json({ data });
+  } catch {
+    return adminApiError(c, 500, "Could not load margin dashboard.", "margin_read_failed");
+  }
+});
+
+protectedAdminRoutes.post("/margin/purchases", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  try {
+    const result = await createAdminMarginPurchase(body, adminModelWriteContext(c));
+    if (!result.ok) {
+      return adminApiError(
+        c,
+        marginErrorStatus(result.error),
+        "Could not save the purchase batch.",
+        result.error
+      );
+    }
+    return c.json({ data: result.batch, replayed: result.replayed });
+  } catch {
+    return adminApiError(c, 500, "Could not save the purchase batch.", "margin_write_failed");
+  }
+});
+
+protectedAdminRoutes.post("/margin/costs", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  try {
+    const result = await createAdminMarginCost(body, adminModelWriteContext(c));
+    if (!result.ok) {
+      return adminApiError(
+        c,
+        marginErrorStatus(result.error),
+        "Could not save the model cost.",
+        result.error
+      );
+    }
+    return c.json({ data: result.cost, replayed: result.replayed });
+  } catch {
+    return adminApiError(c, 500, "Could not save the model cost.", "margin_write_failed");
+  }
 });
 
 protectedAdminRoutes.patch("/pricing/:modelId", async (c) => {

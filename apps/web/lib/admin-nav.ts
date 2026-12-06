@@ -128,6 +128,13 @@ export const ADMIN_NAV_ITEMS: AdminNavItem[] = [
     group: "catalog",
   },
   {
+    href: "/admin/margin",
+    labelKey: "admin.nav.margin",
+    icon: Receipt,
+    prefetch: true,
+    group: "catalog",
+  },
+  {
     href: "/admin/recharge-plans",
     labelKey: "admin.nav.rechargePlans",
     icon: Package,
