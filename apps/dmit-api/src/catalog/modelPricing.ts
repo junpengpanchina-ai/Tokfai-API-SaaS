@@ -265,6 +265,7 @@ export async function listPublicModelPricing(): Promise<PublicModelPricingItem[]
     if (!(pricing.visible === true || pricing.billable === true)) continue;
 
     const billingType = resolveBillingType(pricing);
+    if (billingType === "image" && isUnavailableImageModel(row.id)) continue;
 
     items.push({
       model_id: row.id,

@@ -6,7 +6,11 @@ import assert from "node:assert/strict";
 
 import { readFileSync } from "node:fs";
 
-import { reconcilePlaygroundModel } from "../apps/web/app/dashboard/playground/playground-model-options.ts";
+import {
+  playgroundModelsRequestUrl,
+  reconcilePlaygroundModel,
+} from "../apps/web/app/dashboard/playground/playground-model-options.ts";
+import { isUnavailableImageModel } from "../apps/dmit-api/src/upstream/imageModelAliases.ts";
 import {
   adminModelQueryRange,
   classifyUpstreamModels,
@@ -869,6 +873,64 @@ assert.equal(
   "gpt-5.4"
 );
 assert.equal(reconcilePlaygroundModel("auto-pro", ["auto-fast", "auto-pro"]), "auto-pro");
+const modelsUrl = "https://api.tokfai.com/v1/models";
+for (const raw of [
+  undefined,
+  "https://api.tokfai.com",
+  "https://api.tokfai.com/",
+  "https://api.tokfai.com/v1",
+  "https://api.tokfai.com/v1/",
+] as const) {
+  assert.equal(
+    playgroundModelsRequestUrl({ NEXT_PUBLIC_DMIT_API_BASE: raw }),
+    modelsUrl
+  );
+}
+assert.equal(
+  playgroundModelsRequestUrl({
+    NEXT_PUBLIC_API_BASE_URL: "https://api.tokfai.com/v1/",
+    NEXT_PUBLIC_DMIT_API_BASE: "https://other.example/v1",
+  }),
+  modelsUrl
+);
+assert.notEqual(
+  playgroundModelsRequestUrl({
+    NEXT_PUBLIC_DMIT_API_BASE: "https://other.example/v1/",
+  }),
+  modelsUrl
+);
+
+const publicPricingSource = readFileSync(
+  new URL("../apps/dmit-api/src/catalog/modelPricing.ts", import.meta.url),
+  "utf8"
+);
+const publicPricingFn = publicPricingSource.slice(
+  publicPricingSource.indexOf("export async function listPublicModelPricing"),
+  publicPricingSource.indexOf("export function priceChatCreditsFromConfig")
+);
+const publicPricingLoop = publicPricingFn.slice(publicPricingFn.indexOf("for (const row"));
+assert.ok(
+  publicPricingLoop.includes(
+    'billingType === "image" && isUnavailableImageModel(row.id)'
+  )
+);
+assert.equal(publicPricingLoop.includes("isModelAllowedForImage"), false);
+assert.equal(publicPricingLoop.includes("supabase("), false);
+assert.equal(publicPricingLoop.includes("await "), false);
+const catalogRows = [
+  { id: "nano-banana-pro", billingType: "image", enabled: true, visible: true },
+  { id: "nano-banana-2-cl", billingType: "image", enabled: true, visible: true },
+  { id: "nano-banana", billingType: "image", enabled: true, visible: true },
+  { id: "gpt-5.4", billingType: "chat", enabled: true, visible: true },
+];
+const customerCatalog = catalogRows.filter(
+  (row) => !(row.billingType === "image" && isUnavailableImageModel(row.id))
+);
+assert.deepEqual(
+  customerCatalog.map((row) => row.id),
+  ["nano-banana", "gpt-5.4"]
+);
+assert.equal(isUnavailableImageModel("nano-banana"), false);
 
 const longBulkKey = `idem-${"k".repeat(180)}`;
 assert.equal(normalizeAuditKey(longBulkKey).length <= 128, true);

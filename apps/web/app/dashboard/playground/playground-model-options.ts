@@ -1,3 +1,5 @@
+import { resolveTokfaiApiBaseUrl } from "@/lib/tokfai-api";
+
 export type PlaygroundChatModelOption = {
   id: string;
   displayName: string;
@@ -12,12 +14,24 @@ export const PLAYGROUND_ROUTE_ALIASES = [
   "gpt-5",
 ] as const;
 
-export async function fetchPlaygroundModelIds(): Promise<string[]> {
-  const base = (process.env.NEXT_PUBLIC_DMIT_API_BASE ?? "https://api.tokfai.com").replace(
-    /\/$/,
-    ""
+/** Same origin order as getDmitBaseUrl, then exactly one /v1/models. */
+export function playgroundModelsRequestUrl(
+  env: {
+    NEXT_PUBLIC_API_BASE_URL?: string | null;
+    NEXT_PUBLIC_DMIT_API_BASE?: string | null;
+  } = {
+    NEXT_PUBLIC_API_BASE_URL: process.env.NEXT_PUBLIC_API_BASE_URL,
+    NEXT_PUBLIC_DMIT_API_BASE: process.env.NEXT_PUBLIC_DMIT_API_BASE,
+  }
+): string {
+  const base = resolveTokfaiApiBaseUrl(
+    env.NEXT_PUBLIC_API_BASE_URL ?? env.NEXT_PUBLIC_DMIT_API_BASE
   );
-  const response = await fetch(`${base}/v1/models`, { cache: "no-store" });
+  return `${base}/v1/models`;
+}
+
+export async function fetchPlaygroundModelIds(): Promise<string[]> {
+  const response = await fetch(playgroundModelsRequestUrl(), { cache: "no-store" });
   if (!response.ok) {
     throw new Error("models_unavailable");
   }
