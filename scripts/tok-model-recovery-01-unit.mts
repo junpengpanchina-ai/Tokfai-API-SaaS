@@ -625,6 +625,12 @@ const patchFn = listSource.slice(
 assert.ok(patchFn.includes("rollback"));
 assert.ok(patchFn.includes("pricingError"));
 assert.ok(patchFn.includes("enabled: rollback.enabled"));
+const archiveFn = listSource.slice(
+  listSource.indexOf("export async function archiveAdminModel"),
+  listSource.indexOf("export async function restoreAdminModel")
+);
+assert.ok(archiveFn.includes("recoveryActionForFlagChange"));
+assert.ok(archiveFn.includes("archiveChangesFlags ? { previous: previousFlags }"));
 
 assert.equal(childAuditBasis("body-key-1", "nonce-a"), "body-key-1");
 assert.notEqual(childAuditBasis("", "nonce-a"), childAuditBasis("", "nonce-b"));

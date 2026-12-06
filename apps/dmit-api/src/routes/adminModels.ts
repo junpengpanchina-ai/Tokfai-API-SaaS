@@ -1512,6 +1512,13 @@ export async function archiveAdminModel(
   const usageLogCount = await countModelUsageLogs(id);
   const archiveAction = resolveArchiveAuditAction(usageLogCount);
   const changedFields = ["enabled", "visible"];
+  const previousFlags = flagSnapshot(existing);
+  const archiveChangesFlags = recoveryActionForFlagChange(previousFlags, {
+    enabled: false,
+    visible: false,
+    pricing_enabled: false,
+    pricing_visible: false,
+  });
 
   await applyModelPatch(
     id,
@@ -1545,7 +1552,7 @@ export async function archiveAdminModel(
     extra: {
       usage_log_count: usageLogCount,
       archived: true,
-      previous: flagSnapshot(existing),
+      ...(archiveChangesFlags ? { previous: previousFlags } : {}),
     },
   });
   if (archiveAction === "models.delete_attempt") {
