@@ -810,6 +810,48 @@ assert.equal(
   "models.unlist"
 );
 assert.equal(recoveryActionForFlagChange(formFlags, formFlags), null);
+assert.equal(
+  recoveryActionForFlagChange(
+    {
+      enabled: false,
+      visible: false,
+      pricing_enabled: false,
+      pricing_visible: false,
+    },
+    {
+      enabled: false,
+      visible: false,
+      pricing_enabled: false,
+      pricing_visible: false,
+    }
+  ),
+  null
+);
+const repeatRepo = memoryRepo([
+  model({
+    id: "repeat-chat",
+    enabled: true,
+    visible: true,
+    pricing_enabled: true,
+    pricing_visible: true,
+    input_credits_per_million_tokens: 4,
+    output_credits_per_million_tokens: 5,
+  }),
+]);
+await runBulkAction({ action: "archive", ids: ["repeat-chat"], repo: repeatRepo });
+const firstSnapshot = structuredClone(repeatRepo.rows.get("repeat-chat")?.snapshot);
+await runBulkAction({ action: "archive", ids: ["repeat-chat"], repo: repeatRepo });
+assert.deepEqual(repeatRepo.rows.get("repeat-chat")?.snapshot, firstSnapshot);
+assert.equal(firstSnapshot?.enabled, true);
+const repeatRestore = await runBulkAction({
+  action: "restore",
+  ids: ["repeat-chat"],
+  repo: repeatRepo,
+});
+assert.ok(!("error" in repeatRestore));
+assert.equal(repeatRepo.rows.get("repeat-chat")?.enabled, true);
+assert.equal(repeatRepo.rows.get("repeat-chat")?.visible, true);
+assert.equal(repeatRepo.rows.get("repeat-chat")?.pricing_visible, true);
 
 const longBulkKey = `idem-${"k".repeat(180)}`;
 assert.equal(normalizeAuditKey(longBulkKey).length <= 128, true);

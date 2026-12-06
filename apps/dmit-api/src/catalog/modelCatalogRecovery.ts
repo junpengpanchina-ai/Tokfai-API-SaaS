@@ -470,6 +470,24 @@ export function postgrestIlikeOr(columns: string[], raw: string | undefined): st
   return columns.map((column) => `${column}.ilike.${pattern}`).join(",");
 }
 
+function nextWithSnapshot(
+  current: RecoveryModel,
+  flags: Partial<FlagSnapshot>
+): RecoveryModel {
+  const nextFlags: FlagSnapshot = {
+    enabled: flags.enabled ?? current.enabled,
+    visible: flags.visible ?? current.visible,
+    pricing_enabled: flags.pricing_enabled ?? current.pricing_enabled,
+    pricing_visible: flags.pricing_visible ?? current.pricing_visible,
+  };
+  const changed = recoveryActionForFlagChange(snapshotOf(current), nextFlags);
+  return {
+    ...current,
+    ...nextFlags,
+    snapshot: changed ? snapshotOf(current) : current.snapshot,
+  };
+}
+
 function snapshotOf(model: RecoveryModel): FlagSnapshot {
   return {
     enabled: model.enabled,
@@ -566,12 +584,10 @@ async function applyOne(
   }
 
   if (action === "unlist") {
-    const next: RecoveryModel = {
-      ...current,
+    const next = nextWithSnapshot(current, {
       visible: false,
       pricing_visible: false,
-      snapshot: snapshotOf(current),
-    };
+    });
     if (!dryRun) {
       try {
         await repo.save(next, { index, action });
@@ -583,14 +599,12 @@ async function applyOne(
   }
 
   if (action === "disable") {
-    const next: RecoveryModel = {
-      ...current,
+    const next = nextWithSnapshot(current, {
       enabled: false,
       visible: false,
       pricing_enabled: false,
       pricing_visible: false,
-      snapshot: snapshotOf(current),
-    };
+    });
     if (!dryRun) {
       try {
         await repo.save(next, { index, action });
@@ -602,14 +616,12 @@ async function applyOne(
   }
 
   if (action === "archive") {
-    const next: RecoveryModel = {
-      ...current,
+    const next = nextWithSnapshot(current, {
       enabled: false,
       visible: false,
       pricing_enabled: false,
       pricing_visible: false,
-      snapshot: snapshotOf(current),
-    };
+    });
     if (!dryRun) {
       try {
         await repo.save(next, { index, action });

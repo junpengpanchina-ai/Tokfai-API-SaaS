@@ -1360,18 +1360,18 @@ export async function updateAdminModel(
       ? parsed.model.model_type
       : existing.model_type ?? undefined
   );
-  const snapshotAction =
-    explicitSnapshot ??
-    (recoveryAction === "publish" || recoveryAction === "restore"
+  const flagChange =
+    recoveryAction === "publish" || recoveryAction === "restore"
       ? null
       : recoveryActionForFlagChange(flagSnapshot(existing), {
           enabled: nextEnabled,
           visible: nextVisible,
           pricing_enabled: normalizedPricing.enabled,
           pricing_visible: normalizedPricing.visible,
-        }));
+        });
   const action =
-    snapshotAction ??
+    flagChange ??
+    explicitSnapshot ??
     (recoveryAction === "restore"
       ? "models.restore"
       : recoveryAction === "publish"
@@ -1429,7 +1429,7 @@ export async function updateAdminModel(
       modelStatus: model.status,
       changedFields: Object.keys(parsed.model),
       extra:
-        snapshotAction && shouldStoreRecoverySnapshot(snapshotAction)
+        flagChange && shouldStoreRecoverySnapshot(flagChange)
           ? { previous: flagSnapshot(existing) }
           : undefined,
     });
