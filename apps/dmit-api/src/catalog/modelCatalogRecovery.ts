@@ -66,6 +66,32 @@ export function shouldStoreRecoverySnapshot(action: string): boolean {
 }
 
 /**
+ * A form save has no recovery_action. Snapshot only when flags turn off.
+ * Metadata and price-only edits, publish, and restore return null.
+ */
+export function recoveryActionForFlagChange(
+  previous: FlagSnapshot,
+  next: FlagSnapshot
+): (typeof RECOVERY_SNAPSHOT_ACTIONS)[number] | null {
+  const turnedOff =
+    (previous.enabled && !next.enabled) ||
+    (previous.visible && !next.visible) ||
+    (previous.pricing_enabled && !next.pricing_enabled) ||
+    (previous.pricing_visible && !next.pricing_visible);
+  if (!turnedOff) return null;
+  if (
+    !next.enabled &&
+    !next.visible &&
+    !next.pricing_enabled &&
+    !next.pricing_visible
+  ) {
+    return "models.archive";
+  }
+  if (!next.enabled || !next.pricing_enabled) return "models.disable";
+  return "models.unlist";
+}
+
+/**
  * Newest-first audit rows. A later restore consumes the snapshot.
  * Publish and ordinary edits are not snapshot sources.
  */
@@ -225,10 +251,17 @@ export function adminModelQueryRange(
 
 const AUDIT_KEY_MAX = 128;
 
-/** Stable child audit key. Hashes only when the raw key exceeds 128 characters. */
+/** Same key for insert, read, renew, and child audits. Long keys use a stable hash. */
+export function normalizeAuditKey(key: string | undefined): string {
+  const trimmed = key?.trim() ?? "";
+  if (trimmed.length <= AUDIT_KEY_MAX) return trimmed;
+  const digest = createHash("sha256").update(trimmed).digest("hex");
+  return `b1-${digest}`.slice(0, AUDIT_KEY_MAX);
+}
+
 /** Body or header key wins. Unkeyed requests get a per-request nonce, not a shared action prefix. */
 export function childAuditBasis(requestKey: string | undefined, nonce: string): string {
-  const key = requestKey?.trim() ?? "";
+  const key = normalizeAuditKey(requestKey);
   if (key) return key;
   const clean = nonce.trim();
   if (!clean) throw new Error("missing_audit_nonce");
@@ -736,12 +769,13 @@ export async function runIdempotentBulk(args: {
 > {
   if (args.ids.length > BULK_MAX_ITEMS) return { ok: false, error: "too_many_models" };
 
+  const bulkKey = normalizeAuditKey(args.bulkKey);
   // Dry runs must not occupy the idempotency key. A later real request can still write.
-  const trackAudit = Boolean(args.bulkKey) && args.dryRun !== true;
+  const trackAudit = Boolean(bulkKey) && args.dryRun !== true;
   let claimToken = "";
-  if (trackAudit && args.bulkKey) {
+  if (trackAudit) {
     const slot = await args.audits.acquire({
-      key: args.bulkKey,
+      key: bulkKey,
       action: args.action === "import" ? "models.bulk_import" : "models.bulk_action",
     });
     if (slot.state === "replay") {
@@ -759,31 +793,26 @@ export async function runIdempotentBulk(args: {
       drafts: args.drafts,
       dryRun: args.dryRun,
       repo: args.repo,
-      beforeBatch:
-        trackAudit && args.bulkKey
-          ? () => args.audits.renew(args.bulkKey, claimToken)
-          : undefined,
+      beforeBatch: trackAudit
+        ? () => args.audits.renew(bulkKey, claimToken)
+        : undefined,
     });
   } catch (error) {
-    if (trackAudit && args.bulkKey && claimToken) {
-      await args.audits.abandon(args.bulkKey, claimToken);
-    }
+    if (trackAudit && claimToken) await args.audits.abandon(bulkKey, claimToken);
     throw error;
   }
   if ("error" in outcome) {
     if (outcome.error === "idempotency_lost") {
       return { ok: false, error: "idempotency_in_progress" };
     }
-    if (trackAudit && args.bulkKey && claimToken) {
-      await args.audits.abandon(args.bulkKey, claimToken);
-    }
+    if (trackAudit && claimToken) await args.audits.abandon(bulkKey, claimToken);
     return { ok: false, error: outcome.error };
   }
 
-  if (trackAudit && args.bulkKey) {
-    const saved = await args.audits.complete(args.bulkKey, outcome, claimToken);
+  if (trackAudit) {
+    const saved = await args.audits.complete(bulkKey, outcome, claimToken);
     if (!saved) {
-      await args.audits.abandon(args.bulkKey, claimToken);
+      await args.audits.abandon(bulkKey, claimToken);
       return { ok: false, error: "bulk_audit_failed" };
     }
   }

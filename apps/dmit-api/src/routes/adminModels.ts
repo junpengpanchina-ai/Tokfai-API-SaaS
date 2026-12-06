@@ -6,6 +6,7 @@ import {
   deriveBulkAuditKey,
   postgrestIlikeOr,
   publicationBlockReason,
+  recoveryActionForFlagChange,
   sanitizeSearch,
   selectRecoverySnapshot,
   shouldStoreRecoverySnapshot,
@@ -1334,7 +1335,7 @@ export async function updateAdminModel(
     return { ok: false, status: 404, error: "model_not_found" };
   }
 
-  const snapshotAction =
+  const explicitSnapshot =
     recoveryAction === "unlist"
       ? "models.unlist"
       : recoveryAction === "disable"
@@ -1342,13 +1343,6 @@ export async function updateAdminModel(
         : recoveryAction === "archive"
           ? "models.archive"
           : null;
-  const action =
-    snapshotAction ??
-    (recoveryAction === "restore"
-      ? "models.restore"
-      : recoveryAction === "publish"
-        ? "models.publish"
-        : resolveModelAuditAction(patchBody, parsed.model));
   const changedFields = collectChangedFieldNames(parsed.model, parsed.pricing);
   const pricingChanged = Object.keys(parsed.pricingRaw).length > 0;
   const nextEnabled =
@@ -1366,6 +1360,23 @@ export async function updateAdminModel(
       ? parsed.model.model_type
       : existing.model_type ?? undefined
   );
+  const snapshotAction =
+    explicitSnapshot ??
+    (recoveryAction === "publish" || recoveryAction === "restore"
+      ? null
+      : recoveryActionForFlagChange(flagSnapshot(existing), {
+          enabled: nextEnabled,
+          visible: nextVisible,
+          pricing_enabled: normalizedPricing.enabled,
+          pricing_visible: normalizedPricing.visible,
+        }));
+  const action =
+    snapshotAction ??
+    (recoveryAction === "restore"
+      ? "models.restore"
+      : recoveryAction === "publish"
+        ? "models.publish"
+        : resolveModelAuditAction(patchBody, parsed.model));
   const publishBlock = publicationBlockReason({
     enabled: nextEnabled,
     visible: nextVisible,

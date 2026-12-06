@@ -13,7 +13,9 @@ import {
   creditsFromPatch,
   deriveBulkAuditKey,
   fetchUpstreamModelList,
+  normalizeAuditKey,
   normalizeImportedModelType,
+  recoveryActionForFlagChange,
   getLastBulkMaxInflight,
   isCustomerCatalogModel,
   isModelCallable,
@@ -783,6 +785,79 @@ assert.equal(staleRepo.rows.get("stale-chat")?.enabled, false);
 assert.equal(pendingAudits.rows.get("stale-key")?.status, "succeeded");
 assert.equal(claimIsStale(new Date(Date.now() - BULK_CLAIM_LEASE_MS - 1).toISOString()), true);
 assert.equal(claimIsStale(new Date().toISOString()), false);
+
+const formFlags = {
+  enabled: true,
+  visible: true,
+  pricing_enabled: true,
+  pricing_visible: true,
+};
+assert.equal(
+  recoveryActionForFlagChange(formFlags, {
+    enabled: false,
+    visible: false,
+    pricing_enabled: false,
+    pricing_visible: false,
+  }),
+  "models.archive"
+);
+assert.equal(
+  recoveryActionForFlagChange(formFlags, {
+    ...formFlags,
+    visible: false,
+    pricing_visible: false,
+  }),
+  "models.unlist"
+);
+assert.equal(recoveryActionForFlagChange(formFlags, formFlags), null);
+
+const longBulkKey = `idem-${"k".repeat(180)}`;
+assert.equal(normalizeAuditKey(longBulkKey).length <= 128, true);
+assert.equal(childAuditBasis(longBulkKey, "nonce"), normalizeAuditKey(longBulkKey));
+const truncating = memoryAudits();
+const truncate = (key: string) => key.slice(0, 128);
+const acquireStored = truncating.acquire.bind(truncating);
+const renewStored = truncating.renew.bind(truncating);
+const completeStored = truncating.complete.bind(truncating);
+const abandonStored = truncating.abandon.bind(truncating);
+truncating.acquire = (record) => acquireStored({ ...record, key: truncate(record.key) });
+truncating.renew = (key, token) => renewStored(truncate(key), token);
+truncating.complete = (key, bulk, token) => completeStored(truncate(key), bulk, token);
+truncating.abandon = (key, token) => abandonStored(truncate(key), token);
+const longRepo = memoryRepo([
+  model({
+    id: "long-key-chat",
+    enabled: true,
+    visible: true,
+    pricing_enabled: true,
+    pricing_visible: true,
+    input_credits_per_million_tokens: 4,
+    output_credits_per_million_tokens: 5,
+  }),
+]);
+const longFirst = await runIdempotentBulk({
+  bulkKey: longBulkKey,
+  action: "unlist",
+  ids: ["long-key-chat"],
+  repo: longRepo,
+  audits: truncating,
+});
+assert.equal(longFirst.ok, true);
+if (!longFirst.ok) throw new Error("long key");
+assert.equal(longFirst.replayed, false);
+assert.equal(longRepo.rows.get("long-key-chat")?.visible, false);
+const longWrites = longRepo.writes;
+const longReplay = await runIdempotentBulk({
+  bulkKey: longBulkKey,
+  action: "unlist",
+  ids: ["long-key-chat"],
+  repo: longRepo,
+  audits: truncating,
+});
+assert.equal(longReplay.ok, true);
+if (!longReplay.ok) throw new Error("long replay");
+assert.equal(longReplay.replayed, true);
+assert.equal(longRepo.writes, longWrites);
 
 console.log("TOKFAI_TOK_MODEL_RECOVERY_01_UNIT_PASS");
 console.log(JSON.stringify({
