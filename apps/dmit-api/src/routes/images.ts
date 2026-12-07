@@ -11,9 +11,14 @@ import {
 } from "../lib/imageProviderIsolation.js";
 import {
   DEFAULT_IMAGE_MODEL_ID,
+  isBlockedVideoModel,
   isModelAllowedForImage,
   listAvailableImageModelIds,
 } from "../catalog/modelCatalog.js";
+import {
+  IMAGE_FAILURE_CHARGE_POINTS,
+  VIDEO_BILLING_NOT_AVAILABLE_CODE,
+} from "../lib/computePoints.js";
 import { isKnownChatModelKind } from "../catalog/modelRegistry.js";
 import { ApiError } from "../errors.js";
 import { parseIdempotencyKey } from "../lib/idempotency.js";
@@ -249,6 +254,24 @@ imageRoutes.post("/v1/images/generations", async (c) => {
       }
       throw err;
     }
+  }
+
+  if (await isBlockedVideoModel(resolvedModel)) {
+    return c.json(
+      {
+        error: {
+          message: "视频计费尚未开放。",
+          code: VIDEO_BILLING_NOT_AVAILABLE_CODE,
+          type: "invalid_request_error",
+          request_id: requestId,
+        },
+        tokfai: {
+          billing_status: "not_billable",
+          credits_charged: IMAGE_FAILURE_CHARGE_POINTS,
+        },
+      },
+      400
+    );
   }
 
   if (!(await isModelAllowedForImage(resolvedModel))) {

@@ -109,10 +109,12 @@ import type { ChatCaller } from "../middleware/chatAuth.js";
 import { supabase } from "../supabase.js";
 import type { UsageLogInsert } from "../types.js";
 import {
+  isBlockedVideoModel,
   isModelAllowedForChat,
   listAvailableChatModelIds,
   priceCreditsFor,
 } from "../catalog/modelCatalog.js";
+import { CHAT_FAILURE_CHARGE_POINTS, splitPromptAndCachedTokens, VIDEO_BILLING_NOT_AVAILABLE_CODE } from "./computePoints.js";
 import { isModelEnabledForTenant } from "../tenants/resolve.js";
 import { providerFetch, isChatFallbackEligible } from "../upstream/grsai.js";
 import {
@@ -340,6 +342,9 @@ interface ChatCompletionUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
   total_tokens?: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number;
+  };
 }
 
 interface ChatCompletionChoice {
@@ -563,6 +568,52 @@ export async function executeChatCompletion(
         billing_status: "not_billable",
         billable: false,
         credits_charged: 0,
+      }),
+      route,
+      routingEvidenceSnapshot(routing)
+    );
+
+    return {
+      ok: false,
+      errorCode,
+      errorMessage,
+      requestId,
+      httpStatus: 400,
+      suggestedModels,
+      routing,
+    };
+  }
+
+  if (await isBlockedVideoModel(requestedRaw)) {
+    const suggestedModels = await listAvailableChatModelIds();
+    const errorCode = VIDEO_BILLING_NOT_AVAILABLE_CODE;
+    const errorMessage = "视频计费尚未开放。";
+
+    log.warn("video_billing_not_available", {
+      code: errorCode,
+      route,
+      requestId,
+      requestedModel: requestedRaw,
+      billing_status: "not_billable",
+      credits_charged: CHAT_FAILURE_CHARGE_POINTS,
+    });
+
+    const routing = makeFailRouting({ errorCode });
+
+    await writeUsageLog(
+      failedUsageLog({
+        user_id: caller.userId,
+        api_key_id: caller.apiKeyId,
+        tenant_id: caller.tenantId,
+        model: requestedRaw,
+        status: "failed",
+        request_id: requestId,
+        error_code: errorCode,
+        error_message: errorMessage,
+        latency_ms: Date.now() - startedAt,
+        billing_status: "not_billable",
+        billable: false,
+        credits_charged: CHAT_FAILURE_CHARGE_POINTS,
       }),
       route,
       routingEvidenceSnapshot(routing)
@@ -5043,11 +5094,13 @@ function normalizeUsage(usage: ChatCompletionUsage | undefined): {
   promptTokens: number | null;
   completionTokens: number | null;
   totalTokens: number | null;
+  cachedTokens: number | null;
 } {
   return {
     promptTokens: toTokenCount(usage?.prompt_tokens),
     completionTokens: toTokenCount(usage?.completion_tokens),
     totalTokens: toTokenCount(usage?.total_tokens),
+    cachedTokens: toTokenCount(usage?.prompt_tokens_details?.cached_tokens),
   };
 }
 
@@ -5107,14 +5160,19 @@ async function assertHasCredits(userId: string): Promise<void> {
 
 async function calculateCreditsCharged(
   model: string,
-  usage: ReturnType<typeof normalizeUsage>,
+  usage: NormalizedChatUsage,
   tenantId?: string | null
 ): Promise<number> {
+  const split = splitPromptAndCachedTokens(
+    usage.promptTokens ?? 0,
+    usage.cachedTokens ?? 0
+  );
   const raw = await priceCreditsFor(
     model,
-    usage.promptTokens ?? 0,
+    split.inputTokens,
     usage.completionTokens ?? 0,
-    tenantId
+    tenantId,
+    split.cachedTokens
   );
   return roundCreditAmount(raw);
 }
@@ -5164,7 +5222,7 @@ function failedUsageLog(fields: FailedUsageLogFields): UsageLogInsert {
     prompt_tokens: null,
     completion_tokens: null,
     total_tokens: null,
-    credits_charged: null,
+    credits_charged: CHAT_FAILURE_CHARGE_POINTS,
     upstream_id: null,
     billable: false,
     finish_reason: null,
