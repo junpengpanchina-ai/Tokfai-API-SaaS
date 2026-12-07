@@ -7,10 +7,13 @@ import { readFileSync } from "node:fs";
 
 import { isSellableVideoModel } from "../apps/dmit-api/src/video/videoCatalog.ts";
 import {
+  DEFAULT_VIDEO_TARGET_GROSS_MARGIN,
   decideVideoAccess,
   evaluateVideoProfit,
   maxActivePointsPerRmb,
   minSafeSalePoints,
+  profitMathAllows,
+  suggestedSalePoints,
   type RechargePlanRateInput,
 } from "../apps/dmit-api/src/video/videoProfit.ts";
 import { buildGenerateBody, parsePoll, parseSubmit } from "../apps/dmit-api/src/video/videoGrsaiAdapter.ts";
@@ -260,19 +263,27 @@ async function main() {
     { amount_cents: 49900, credits: 5_988_000, currency: "cny", enabled: true, visible: true, archived_at: null },
     { amount_cents: 99900, credits: 11_988_000, currency: "cny", enabled: true, visible: true, archived_at: null },
     { amount_cents: 1000, credits: 9_000_000, currency: "cny", enabled: false, visible: true, archived_at: null },
+    { amount_cents: 1000, credits: 8_000_000, currency: "cny", enabled: true, visible: true, archived_at: "2026-01-01" },
   ];
   const rate = maxActivePointsPerRmb(catalogPlans);
-  assert.equal(rate, Math.max(...catalogPlans.filter((plan) => plan.enabled).map((plan) => (plan.credits * 100) / plan.amount_cents)));
-  assert.equal(minSafeSalePoints(0.05, 0.2, rate!), 750);
-  assert.equal(minSafeSalePoints(0.07, 0.2, rate!), 1050);
-  assert.equal(minSafeSalePoints(0.15, 0.2, rate!), 2250);
+  const activeRates = catalogPlans
+    .filter((plan) => plan.enabled && plan.visible && !plan.archived_at)
+    .map((plan) => (plan.credits * 100) / plan.amount_cents);
+  assert.equal(rate, Math.max(...activeRates));
+  assert.equal(DEFAULT_VIDEO_TARGET_GROSS_MARGIN, 0.3);
+  const floor480 = minSafeSalePoints(0.05, DEFAULT_VIDEO_TARGET_GROSS_MARGIN, rate!);
+  const floor768 = minSafeSalePoints(0.07, DEFAULT_VIDEO_TARGET_GROSS_MARGIN, rate!);
+  const floor1080 = minSafeSalePoints(0.15, DEFAULT_VIDEO_TARGET_GROSS_MARGIN, rate!);
+  assert.equal(suggestedSalePoints(floor480), 900);
+  assert.equal(suggestedSalePoints(floor768), 1200);
+  assert.equal(suggestedSalePoints(floor1080), 2600);
   const richer = maxActivePointsPerRmb([{ amount_cents: 1000, credits: 150_000, currency: "cny", enabled: true, visible: true, archived_at: null }]);
   assert.notEqual(richer, rate);
-  assert.equal(minSafeSalePoints(0.05, 0.2, richer!), 938);
+  assert.notEqual(suggestedSalePoints(minSafeSalePoints(0.05, DEFAULT_VIDEO_TARGET_GROSS_MARGIN, richer!)), 900);
 
   const gate = {
     plans: catalogPlans,
-    targetGrossMargin: 0.2,
+    targetGrossMargin: DEFAULT_VIDEO_TARGET_GROSS_MARGIN,
     routeEnabled: true,
     upstreamConfigured: true,
     protocolConfirmed: true,
@@ -282,14 +293,27 @@ async function main() {
   const loss = evaluateVideoProfit({ ...gate, salePoints: 500, upstreamCostRmb: 0.05 });
   assert.equal(loss.allow_enable, false);
   assert.ok(loss.blocks.includes("negative_margin"));
-  const below = evaluateVideoProfit({ ...gate, salePoints: 749, upstreamCostRmb: 0.05 });
-  assert.ok(below.blocks.includes("margin_below_floor"));
-  const exact = evaluateVideoProfit({ ...gate, salePoints: 750, upstreamCostRmb: 0.05 });
-  assert.equal(exact.allow_enable, true);
-  assert.equal(exact.floor_gross_margin, 0.2);
-  assert.equal(evaluateVideoProfit({ ...gate, salePoints: 750, upstreamCostRmb: null }).blocks.includes("upstream_cost_missing"), true);
-  assert.equal(evaluateVideoProfit({ ...gate, plans: [], salePoints: 750, upstreamCostRmb: 0.05 }).blocks.includes("recharge_plan_missing"), true);
-  assert.equal(evaluateVideoProfit({ ...gate, salePoints: 750, upstreamCostRmb: 0.05, routeEnabled: false }).allow_enable, false);
+  assert.equal(loss.floor_gross_profit_rmb != null && loss.floor_gross_profit_rmb <= 0, true);
+  for (const [points, cost] of [[750, 0.05], [1050, 0.07], [2250, 0.15]] as const) {
+    const rejected = evaluateVideoProfit({ ...gate, salePoints: points, upstreamCostRmb: cost });
+    assert.equal(rejected.allow_enable, false);
+    assert.equal(profitMathAllows(rejected), false);
+  }
+  const approved = [
+    evaluateVideoProfit({ ...gate, salePoints: 900, upstreamCostRmb: 0.05 }),
+    evaluateVideoProfit({ ...gate, salePoints: 1200, upstreamCostRmb: 0.07 }),
+    evaluateVideoProfit({ ...gate, salePoints: 2600, upstreamCostRmb: 0.15 }),
+  ];
+  for (const quote of approved) {
+    assert.equal(quote.allow_enable, true);
+    assert.equal(profitMathAllows(quote), quote.allow_enable);
+    assert.ok((quote.floor_gross_profit_rmb ?? 0) > 0);
+    assert.ok((quote.floor_gross_margin ?? 0) >= DEFAULT_VIDEO_TARGET_GROSS_MARGIN);
+  }
+  assert.equal(approved[1]?.floor_gross_margin, 0.3);
+  assert.equal(evaluateVideoProfit({ ...gate, salePoints: 900, upstreamCostRmb: null }).blocks.includes("upstream_cost_missing"), true);
+  assert.equal(evaluateVideoProfit({ ...gate, plans: [], salePoints: 900, upstreamCostRmb: 0.05 }).blocks.includes("recharge_plan_missing"), true);
+  assert.equal(evaluateVideoProfit({ ...gate, salePoints: 900, upstreamCostRmb: 0.05, routeEnabled: false }).allow_enable, false);
 
   const hiddenBase = {
     routeEnabled: true,
@@ -305,6 +329,8 @@ async function main() {
     testUserIds: ["user-canary"],
   };
   assert.equal(decideVideoAccess({ ...hiddenBase, userId: "user-canary" }).mode, "canary");
+  assert.equal(decideVideoAccess({ ...hiddenBase, userId: "user-canary", profitAllowsSale: false }).code, "variant_not_found");
+  assert.equal(decideVideoAccess({ ...hiddenBase, userId: "user-canary", profitAllowsSale: profitMathAllows(approved[0]!) }).mode, "canary");
   assert.equal(decideVideoAccess({ ...hiddenBase, userId: "user-public" }).code, "variant_not_found");
   assert.equal(decideVideoAccess({ ...hiddenBase, userId: "user-canary", routeEnabled: false }).code, "route_disabled");
   assert.equal(decideVideoAccess({ ...hiddenBase, userId: "user-public", modelFound: false }).code, "variant_not_found");
@@ -345,6 +371,12 @@ async function main() {
   assert.ok(sql.includes("p_points is null or p_points <= 0"));
   assert.ok(sql.includes("p_charged is null or p_charged <= 0"));
   assert.ok(sql.includes("video_variant_profit_block"));
+  assert.ok(sql.includes("values ('default', 0.30)"));
+  assert.ok(sql.includes("v_target := 0.30"));
+  const dbSource = readFileSync(new URL("../apps/dmit-api/src/video/videoDb.ts", import.meta.url), "utf8");
+  assert.ok(dbSource.includes("evaluateVideoProfit"));
+  assert.ok(dbSource.includes("profitMathAllows"));
+  assert.ok(dbSource.includes("DEFAULT_VIDEO_TARGET_GROSS_MARGIN"));
   assert.ok(sql.includes("enabled = false"));
   const profitSource = readFileSync(new URL("../apps/dmit-api/src/video/videoProfit.ts", import.meta.url), "utf8");
   assert.equal(profitSource.includes("12000"), false);

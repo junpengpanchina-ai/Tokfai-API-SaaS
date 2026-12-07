@@ -340,7 +340,7 @@ create table if not exists public.video_profit_policy (
   constraint video_profit_policy_margin_chk check (target_gross_margin > 0 and target_gross_margin < 0.80)
 );
 insert into public.video_profit_policy (id, target_gross_margin)
-values ('default', 0.20)
+values ('default', 0.30)
 on conflict (id) do nothing;
 
 create table if not exists public.video_rollout_gate (
@@ -407,7 +407,7 @@ begin
   end if;
   select target_gross_margin into v_target from public.video_profit_policy where id = 'default';
   if v_target is null or v_target <= 0 or v_target >= 0.80 then
-    v_target := 0.20;
+    v_target := 0.30;
   end if;
   v_revenue := p_sale_points / v_rate;
   v_profit := v_revenue - v_cost;

@@ -1,6 +1,6 @@
 /** Conservative video margin from active recharge plans. No fixed points-per-RMB constant. */
 
-export const DEFAULT_VIDEO_TARGET_GROSS_MARGIN = 0.2;
+export const DEFAULT_VIDEO_TARGET_GROSS_MARGIN = 0.3;
 export const VIDEO_SALE_POINT_STEP = 50;
 
 export type VideoProfitBlock =

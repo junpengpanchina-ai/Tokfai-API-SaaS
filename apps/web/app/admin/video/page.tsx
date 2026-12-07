@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
 const EMPTY: AdminVideoDashboard = {
   route_enabled: false,
   upstream_configured: false,
-  target_gross_margin: 0.2,
+  target_gross_margin: 0.3,
   max_active_points_per_rmb: null,
   smoke_passed: false,
   billing_consistency_clear: false,

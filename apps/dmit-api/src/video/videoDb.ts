@@ -6,6 +6,7 @@ import { supabase } from "../supabase.js";
 import { videoListItem } from "./videoCatalog.js";
 import {
   assertTargetGrossMargin,
+  DEFAULT_VIDEO_TARGET_GROSS_MARGIN,
   decideVideoAccess,
   evaluateVideoProfit,
   parseVideoTestUserIds,
@@ -131,8 +132,8 @@ async function loadProfitContext() {
     supabase().from("video_rollout_gate").select("last_smoke_passed_at, billing_consistency_clear").eq("id", "default").maybeSingle(),
     supabase().from("model_cost_versions").select("model_id, video_unit, video_rmb_per_unit, effective_from").eq("cost_kind", "video"),
   ]);
-  const configured = Number(policy?.target_gross_margin ?? process.env.TOKFAI_VIDEO_TARGET_GROSS_MARGIN ?? 0.2);
-  const target = configured > 0 && configured < 0.8 ? configured : 0.2;
+  const configured = Number(policy?.target_gross_margin ?? process.env.TOKFAI_VIDEO_TARGET_GROSS_MARGIN ?? DEFAULT_VIDEO_TARGET_GROSS_MARGIN);
+  const target = configured > 0 && configured < 0.8 ? configured : DEFAULT_VIDEO_TARGET_GROSS_MARGIN;
   return {
     plans: (plans ?? []) as PlanRow[],
     costs: (costs ?? []) as CostRow[],
