@@ -24,6 +24,8 @@ import {
   fetchUpstreamModelList,
   normalizeAuditKey,
   normalizeImportedModelType,
+  parseUpstreamCatalogRow,
+  readUpstreamModelType,
   recoveryActionForFlagChange,
   getLastBulkMaxInflight,
   isCustomerCatalogModel,
@@ -35,6 +37,8 @@ import {
   publicationBlockReason,
   runBulkAction,
   runIdempotentBulk,
+  selectableUpstreamOnlyIds,
+  summarizeUpstreamDiffs,
   RECOVERY_SNAPSHOT_LOOKUP_LIMIT,
   completeFlagSnapshot,
   resolveBoundedRecoverySnapshot,
@@ -674,6 +678,113 @@ assert.equal(
 );
 assert.equal(normalizeImportedModelType("video"), "video");
 assert.equal(normalizeImportedModelType("image"), "image");
+assert.equal(normalizeImportedModelType("chat"), "chat");
+assert.equal(normalizeImportedModelType("other"), "other");
+assert.equal(normalizeImportedModelType("IMAGE"), "image");
+assert.equal(normalizeImportedModelType("audio"), "other");
+assert.equal(normalizeImportedModelType(undefined), "other");
+assert.equal(normalizeImportedModelType(""), "other");
+assert.equal(readUpstreamModelType("model").explicit, false);
+assert.deepEqual(
+  parseUpstreamCatalogRow({
+    id: "nano-banana",
+    name: "Nano Banana",
+    owned_by: "grsai",
+    model_type: "image",
+  }),
+  {
+    id: "nano-banana",
+    display_name: "Nano Banana",
+    owned_by: "grsai",
+    model_type: "image",
+    type_explicit: true,
+  }
+);
+assert.equal(
+  parseUpstreamCatalogRow({ id: "mystery-model", type: "model" }).model_type,
+  "other"
+);
+assert.equal(
+  parseUpstreamCatalogRow({ id: "mystery-model", type: "model" }).type_explicit,
+  false
+);
+assert.equal(JSON.stringify(parseUpstreamCatalogRow({ id: "safe" })).includes("sk-"), false);
+
+const shelf = classifyUpstreamModels(
+  [
+    { id: "new-image", display_name: "New Image", owned_by: "grsai", model_type: "image", type_explicit: true },
+    { id: "new-unknown", display_name: "Mystery", model_type: "other", type_explicit: false },
+    { id: "kept-chat", display_name: "Kept", model_type: "chat", type_explicit: true },
+    { id: "typed-chat", display_name: "Typed", model_type: "image", type_explicit: true },
+  ],
+  [
+    { id: "kept-chat", display_name: "Kept", model_type: "chat" },
+    { id: "typed-chat", display_name: "Typed", model_type: "chat" },
+    { id: "only-local", display_name: "Local", model_type: "chat" },
+  ]
+);
+assert.equal(shelf.find((row) => row.id === "new-image")?.model_type, "image");
+assert.equal(shelf.find((row) => row.id === "new-image")?.display_name, "New Image");
+assert.equal(shelf.find((row) => row.id === "new-image")?.owned_by, "grsai");
+assert.equal(shelf.find((row) => row.id === "new-unknown")?.diff, "upstream_only");
+assert.equal(shelf.find((row) => row.id === "new-unknown")?.model_type, "other");
+assert.equal(shelf.find((row) => row.id === "typed-chat")?.diff, "changed");
+assert.equal(shelf.find((row) => row.id === "typed-chat")?.reason, "model_type");
+assert.equal(shelf.find((row) => row.id === "only-local")?.diff, "local_only");
+const shelfCounts = summarizeUpstreamDiffs(shelf);
+assert.equal(shelfCounts.upstream_only, 2);
+assert.equal(shelfCounts.changed, 1);
+assert.equal(shelfCounts.local_only, 1);
+assert.equal(shelfCounts.existing, 1);
+const manyNew = Array.from({ length: 120 }, (_, index) => ({
+  id: `new-model-${index}`,
+  diff: "upstream_only" as const,
+}));
+assert.equal(selectableUpstreamOnlyIds(manyNew).length, 100);
+assert.equal(selectableUpstreamOnlyIds(shelf).includes("only-local"), false);
+assert.equal(selectableUpstreamOnlyIds(shelf).includes("typed-chat"), false);
+
+const shelfRepo = memoryRepo();
+const shelfImport = await runBulkAction({
+  action: "import",
+  ids: ["new-image", "new-unknown"],
+  drafts: [
+    model({
+      id: "new-image",
+      display_name: "New Image",
+      model_type: "image",
+      enabled: true,
+      visible: true,
+      pricing_enabled: true,
+      pricing_visible: true,
+      image_credits_per_generation: 1400,
+    }),
+    model({
+      id: "new-unknown",
+      display_name: "Mystery",
+      model_type: normalizeImportedModelType("not-a-type"),
+      enabled: true,
+      visible: true,
+      pricing_enabled: true,
+    }),
+  ],
+  repo: shelfRepo,
+});
+assert.equal(shelfImport.items.every((row) => row.status === "success"), true);
+const importedImage = shelfRepo.rows.get("new-image");
+const importedOther = shelfRepo.rows.get("new-unknown");
+assert.equal(importedImage?.display_name, "New Image");
+assert.equal(importedImage?.model_type, "image");
+assert.equal(importedImage?.enabled, false);
+assert.equal(importedImage?.visible, false);
+assert.equal(importedImage?.pricing_enabled, false);
+assert.equal(importedImage?.pricing_visible, false);
+assert.equal(importedImage?.image_credits_per_generation, 0);
+assert.equal(importedOther?.model_type, "other");
+assert.equal(importedOther?.enabled, false);
+assert.equal(importedOther?.pricing_enabled, false);
+assert.equal(shelfRepo.rows.has("typed-chat"), false);
+assert.equal(shelfRepo.rows.has("only-local"), false);
 assert.equal(
   classifyUpstreamModels(
     [{ id: "same-chat" }],

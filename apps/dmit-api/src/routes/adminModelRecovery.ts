@@ -12,9 +12,10 @@ import {
   claimIsStale,
   classifyUpstreamModels,
   deriveBulkAuditKey,
-  normalizeImportedModelType,
   fetchUpstreamModelList,
+  normalizeImportedModelType,
   runIdempotentBulk,
+  summarizeUpstreamDiffs,
   type BulkActionName,
   type BulkAuditStore,
   type BulkRunResult,
@@ -110,7 +111,7 @@ export function recoveryRepo(ctx: AdminModelWriteContext): CatalogRecoveryRepo {
           id: model.id,
           display_name: model.display_name,
           provider: model.provider,
-          model_type: model.model_type === "other" ? "chat" : model.model_type,
+          model_type: model.model_type,
           enabled: false,
           visible: false,
           pricing_enabled: false,
@@ -286,7 +287,7 @@ export async function previewUpstreamCatalog(provider: string): Promise<
 
   const { data, error } = await supabase()
     .from("models")
-    .select("id, display_name, provider");
+    .select("id, display_name, provider, model_type");
   if (error) {
     return { ok: false, error: "upstream_unavailable" };
   }
@@ -296,17 +297,10 @@ export async function previewUpstreamCatalog(provider: string): Promise<
       id: string;
       display_name: string | null;
       provider: string | null;
+      model_type: string | null;
     }>
   );
-  const counts = {
-    upstream_only: 0,
-    existing: 0,
-    changed: 0,
-    local_only: 0,
-    invalid: 0,
-  };
-  for (const item of items) counts[item.diff] += 1;
-  return { ok: true, provider, counts, items };
+  return { ok: true, provider, counts: summarizeUpstreamDiffs(items), items };
 }
 
 export async function runAdminModelBulk(args: {

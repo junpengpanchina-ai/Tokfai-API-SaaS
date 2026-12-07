@@ -34,18 +34,25 @@ export type UpstreamModelIdentity = {
   id: string;
   display_name?: string | null;
   owned_by?: string | null;
+  model_type?: RecoveryModelType | null;
+  /** True when upstream sent a type field. Missing type does not count as a data change. */
+  type_explicit?: boolean;
 };
 
 export type LocalModelIdentity = {
   id: string;
   display_name?: string | null;
   provider?: string | null;
+  model_type?: string | null;
 };
 
 export type ClassifiedUpstreamModel = {
   id: string;
   diff: UpstreamDiffClass;
   reason?: string;
+  display_name?: string | null;
+  owned_by?: string | null;
+  model_type?: RecoveryModelType | null;
 };
 
 export type RecoveryModelType = "chat" | "image" | "video" | "other";
@@ -380,11 +387,53 @@ export function creditsFromPatch(
   return existing ?? 0;
 }
 
-export function normalizeImportedModelType(value: unknown): RecoveryModelType {
-  if (value === "image" || value === "video" || value === "chat" || value === "other") {
-    return value;
+const EXPLICIT_MODEL_TYPES = new Set<RecoveryModelType>([
+  "chat",
+  "image",
+  "video",
+  "other",
+]);
+
+/** Explicit chat/image/video/other is kept. Missing or unknown values become other. */
+export function readUpstreamModelType(value: unknown): {
+  model_type: RecoveryModelType;
+  explicit: boolean;
+} {
+  if (typeof value !== "string") return { model_type: "other", explicit: false };
+  const token = value.trim().toLowerCase();
+  if (!token || token === "model") return { model_type: "other", explicit: false };
+  if (EXPLICIT_MODEL_TYPES.has(token as RecoveryModelType)) {
+    return { model_type: token as RecoveryModelType, explicit: true };
   }
-  return "chat";
+  return { model_type: "other", explicit: true };
+}
+
+export function normalizeImportedModelType(value: unknown): RecoveryModelType {
+  return readUpstreamModelType(value).model_type;
+}
+
+export function parseUpstreamCatalogRow(
+  row: Record<string, unknown>
+): UpstreamModelIdentity {
+  let typeRead = readUpstreamModelType(undefined);
+  for (const key of ["model_type", "type"] as const) {
+    const raw = row[key];
+    if (typeof raw !== "string") continue;
+    const token = raw.trim().toLowerCase();
+    if (!token || token === "model") continue;
+    typeRead = readUpstreamModelType(raw);
+    break;
+  }
+  const named = [row.display_name, row.name].find(
+    (value) => typeof value === "string" && value.trim().length > 0
+  );
+  return {
+    id: typeof row.id === "string" ? row.id : "",
+    display_name: typeof named === "string" ? named.trim() : null,
+    owned_by: typeof row.owned_by === "string" ? row.owned_by : null,
+    model_type: typeRead.model_type,
+    type_explicit: typeRead.explicit,
+  };
 }
 
 export function deriveBulkAuditKey(args: {
@@ -469,27 +518,45 @@ export function classifyUpstreamModels(
 
   for (const item of upstream) {
     const id = item.id?.trim() ?? "";
+    const meta = {
+      display_name: item.display_name ?? null,
+      owned_by: item.owned_by ?? null,
+      model_type: item.model_type ?? "other",
+    };
     if (!isLegalModelId(id)) {
       rows.push({
         id: id || "(empty)",
         diff: "invalid",
         reason: "invalid_model_id",
+        ...meta,
       });
       continue;
     }
     seenUpstream.add(id);
     const current = localById.get(id);
     if (!current) {
-      rows.push({ id, diff: "upstream_only" });
+      rows.push({ id, diff: "upstream_only", ...meta });
       continue;
     }
-    const upstreamName = (item.display_name ?? item.owned_by ?? "").trim();
-    const localName = (current.display_name ?? current.provider ?? "").trim();
+    const reasons: string[] = [];
+    const upstreamName = (item.display_name ?? "").trim();
+    const localName = (current.display_name ?? "").trim();
     if (upstreamName && localName && upstreamName !== localName) {
-      rows.push({ id, diff: "changed", reason: "display_name" });
+      reasons.push("display_name");
+    }
+    if (
+      item.type_explicit === true &&
+      item.model_type &&
+      current.model_type &&
+      item.model_type !== current.model_type
+    ) {
+      reasons.push("model_type");
+    }
+    if (reasons.length > 0) {
+      rows.push({ id, diff: "changed", reason: reasons.join(","), ...meta });
       continue;
     }
-    rows.push({ id, diff: "existing" });
+    rows.push({ id, diff: "existing", ...meta });
   }
 
   for (const row of local) {
@@ -499,6 +566,35 @@ export function classifyUpstreamModels(
   }
 
   return rows;
+}
+
+export function summarizeUpstreamDiffs(
+  items: Array<{ diff: UpstreamDiffClass }>
+): Record<UpstreamDiffClass, number> {
+  const counts: Record<UpstreamDiffClass, number> = {
+    upstream_only: 0,
+    existing: 0,
+    changed: 0,
+    local_only: 0,
+    invalid: 0,
+  };
+  for (const item of items) counts[item.diff] += 1;
+  return counts;
+}
+
+/** New upstream ids an operator may import in one request. */
+export function selectableUpstreamOnlyIds(
+  items: Array<{ id: string; diff: UpstreamDiffClass }>,
+  max = BULK_MAX_ITEMS
+): string[] {
+  const ids: string[] = [];
+  for (const item of items) {
+    if (item.diff !== "upstream_only") continue;
+    if (!isLegalModelId(item.id)) continue;
+    ids.push(item.id);
+    if (ids.length >= max) break;
+  }
+  return ids;
 }
 
 export function pageModels<T extends { id: string; display_name?: string | null; provider?: string | null; model_type?: string | null; enabled?: boolean | null; visible?: boolean | null }>(
@@ -979,11 +1075,7 @@ export async function fetchUpstreamModelList(args: {
       const models = Array.isArray(parsed.data) ? parsed.data : [];
       return {
         ok: true,
-        models: models.map((row) => ({
-          id: typeof row.id === "string" ? row.id : "",
-          display_name: typeof row.display_name === "string" ? row.display_name : null,
-          owned_by: typeof row.owned_by === "string" ? row.owned_by : null,
-        })),
+        models: models.map((row) => parseUpstreamCatalogRow(row)),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : "upstream_unavailable";
