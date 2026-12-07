@@ -1496,3 +1496,78 @@ export async function fetchAdminTenantEconomics(
   );
   return res.data;
 }
+
+export type AdminVideoVariant = {
+  id: string;
+  model_id: string;
+  variant_key: string;
+  provider: string;
+  resolution: string;
+  min_duration_seconds: number;
+  max_duration_seconds: number;
+  supports_text: boolean;
+  supports_first_frame: boolean;
+  supports_reference_image: boolean;
+  supports_audio: boolean;
+  sale_unit: "per_second" | "per_request";
+  sale_points_per_unit: number;
+  enabled: boolean;
+  sale_rmb: number;
+  cost_rmb: number | null;
+  unit_margin_rmb: number | null;
+  margin_rate: number | null;
+  cost_note: string | null;
+};
+
+export type AdminVideoDashboard = {
+  route_enabled: boolean;
+  upstream_configured: boolean;
+  summary: {
+    success_rate: number | null;
+    processing: number;
+    manual_review: number;
+    failure_reasons: Array<{ code: string; count: number }>;
+  };
+  models: Array<{ id: string; display_name: string | null; provider: string | null; enabled: boolean; visible: boolean }>;
+  variants: AdminVideoVariant[];
+  jobs: Array<{ id: string; status: string; model_id: string | null; reserved_points: number; error_code: string | null; created_at: string }>;
+};
+
+export async function fetchAdminVideo(): Promise<AdminVideoDashboard> {
+  const res = await fetchAdminApi<{ data: AdminVideoDashboard }>("/admin/video");
+  return res.data;
+}
+
+export async function updateAdminVideoVariant(
+  id: string,
+  body: { sale_points_per_unit?: number; enabled?: boolean; sale_unit?: "per_second" | "per_request" }
+) {
+  const res = await fetchAdminApi<{ data: AdminVideoVariant }>(
+    `/admin/video/variants/${encodeURIComponent(id)}`,
+    { method: "PATCH", json: body, idempotencyKey: crypto.randomUUID() }
+  );
+  return res.data;
+}
+
+export async function resolveAdminVideoJob(id: string, action: "refund" | "settle", resultUrl?: string) {
+  const res = await fetchAdminApi<{ data: { id: string; action: string } }>(
+    `/admin/video/jobs/${encodeURIComponent(id)}/${action}`,
+    { method: "POST", json: resultUrl ? { result_url: resultUrl } : {}, idempotencyKey: crypto.randomUUID() }
+  );
+  return res.data;
+}
+
+export async function createAdminVideoVariant(body: {
+  model_id: string;
+  resolution: string;
+  sale_unit: "per_second" | "per_request";
+  sale_points_per_unit: number;
+  variant_key?: string;
+}) {
+  const res = await fetchAdminApi<{ data: AdminVideoVariant }>("/admin/video/variants", {
+    method: "POST",
+    json: body,
+    idempotencyKey: crypto.randomUUID(),
+  });
+  return res.data;
+}

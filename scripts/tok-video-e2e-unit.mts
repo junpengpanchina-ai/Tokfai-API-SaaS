@@ -1,0 +1,290 @@
+/**
+ * TOK-VIDEO-END-TO-END-01
+ * In-memory video billing. Does not call GRSAI or Supabase.
+ */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+import { isSellableVideoModel, videoMargin } from "../apps/dmit-api/src/video/videoCatalog.ts";
+import { buildGenerateBody, parsePoll, parseSubmit } from "../apps/dmit-api/src/video/videoGrsaiAdapter.ts";
+import { reconcileVideoBatch } from "../apps/dmit-api/src/video/videoJobReconciler.ts";
+import {
+  applyPoll,
+  chargedPointsForSuccess,
+  publicCredits,
+  reservePoints,
+  type VideoAccount,
+  type VideoJob,
+  type VideoLedgerEntry,
+  type VideoVariant,
+} from "../apps/dmit-api/src/video/videoMachine.ts";
+import { createVideoJob, creditsOf, reconcileOne, VideoFlowError, type VideoStore, type VideoUpstream } from "../apps/dmit-api/src/video/videoOrchestrator.ts";
+
+function variant(overrides: Partial<VideoVariant> = {}): VideoVariant {
+  return {
+    id: "variant-480",
+    model_id: "minimax-h3",
+    variant_key: "480p",
+    provider: "grsai",
+    resolution: "480p",
+    min_duration_seconds: 1,
+    max_duration_seconds: 15,
+    supports_text: true,
+    supports_first_frame: true,
+    supports_reference_image: true,
+    supports_audio: true,
+    sale_unit: "per_second",
+    sale_points_per_unit: 500,
+    enabled: true,
+    model_type: "video",
+    ...overrides,
+  };
+}
+
+function account(balance = 100_000): VideoAccount {
+  return { balance, ledger: [], usage: [] };
+}
+
+function memoryStore(): VideoStore & { jobs: Map<string, VideoJob> } {
+  const jobs = new Map<string, VideoJob>();
+  const chains = new Map<string, Promise<void>>();
+  return {
+    jobs,
+    async findByIdempotency(userId, key) {
+      return [...jobs.values()].find((job) => job.user_id === userId && job.idempotency_key === key) ?? null;
+    },
+    async insertReserved(job) {
+      if ([...jobs.values()].some((row) => row.user_id === job.user_id && row.idempotency_key === job.idempotency_key)) {
+        throw new Error("duplicate_reserve");
+      }
+      jobs.set(job.id, job);
+      return job;
+    },
+    async save(job) {
+      jobs.set(job.id, job);
+      return job;
+    },
+    async listOpen() {
+      return [...jobs.values()].filter((job) => job.status === "submitted" || job.status === "processing");
+    },
+    async get(id) {
+      return jobs.get(id) ?? null;
+    },
+    async withLock(_id, run) {
+      const previous = chains.get(_id) ?? Promise.resolve();
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const tail = previous.then(() => gate);
+      chains.set(_id, tail);
+      await previous;
+      try {
+        return await run();
+      } finally {
+        release();
+      }
+    },
+  };
+}
+
+function upstream(polls: Array<Record<string, unknown>>, submit: { id?: string; fail?: "definite" | "unknown" } = { id: "up-1" }): VideoUpstream {
+  return {
+    async submit() {
+      if (submit.fail === "definite") throw Object.assign(new Error("rejected"), { definite: true });
+      if (submit.fail === "unknown") throw Object.assign(new Error("timeout"), { definite: false });
+      return { upstreamJobId: submit.id ?? "up-1", providerStatus: "running" };
+    },
+    async poll() {
+      const next = polls.shift();
+      if (!next) return { status: "running", progress: 10, resultUrl: null, durationSeconds: null, error: null };
+      return parsePoll(next);
+    },
+  };
+}
+
+const now = new Date("2026-12-07T00:00:00.000Z");
+
+async function create(store: ReturnType<typeof memoryStore>, acc: VideoAccount, spec = variant(), duration = 4, key = "idem-12345678", extra: Record<string, unknown> = {}) {
+  return createVideoJob({
+    userId: "user-1",
+    apiKeyId: "key-1",
+    idempotencyKey: key,
+    variant: spec,
+    requestId: `job-${key}`,
+    model: "minimax-h3",
+    prompt: "a glass of water",
+    aspectRatio: "landscape",
+    resolution: spec.resolution,
+    duration,
+    ...extra,
+  }, store, upstream([]), acc, now);
+}
+
+async function main() {
+  await assert.rejects(() => create(memoryStore(), account(), variant(), 4, ""), /missing_idempotency_key/);
+
+  const replayStore = memoryStore();
+  const replayAccount = account();
+  const first = await create(replayStore, replayAccount);
+  const second = await create(replayStore, replayAccount);
+  assert.equal(first.id, second.id);
+  assert.equal(replayAccount.ledger.filter((row) => row.type === "debit").length, 1);
+  assert.equal(replayAccount.balance, 100_000 - 2_000);
+
+  const poor = account(100);
+  await assert.rejects(() => create(memoryStore(), poor), (error: unknown) => error instanceof VideoFlowError && error.code === "insufficient_credits");
+  assert.equal(poor.balance, 100);
+
+  await assert.rejects(() => create(memoryStore(), account(), variant({ model_type: "chat" })), (error: unknown) => error instanceof VideoFlowError && error.code === "model_not_video");
+  await assert.rejects(() => create(memoryStore(), account(), variant({ enabled: false })), (error: unknown) => error instanceof VideoFlowError && error.code === "variant_disabled");
+  assert.equal(reservePoints(variant(), 4), 2_000);
+  assert.equal(reservePoints(variant({ sale_unit: "per_request", sale_points_per_unit: 800 }), 4), 800);
+  assert.throws(() => reservePoints({ sale_unit: "other" as "per_second", sale_points_per_unit: 10 }, 4));
+
+  const failStore = memoryStore();
+  const failAccount = account();
+  const failed = await createVideoJob({
+    userId: "user-1", apiKeyId: null, idempotencyKey: "idem-fail-01", variant: variant(), requestId: "job-fail",
+    model: "minimax-h3", prompt: "water", aspectRatio: "landscape", resolution: "480p", duration: 4,
+  }, failStore, upstream([], { fail: "definite" }), failAccount, now);
+  assert.equal(failed.status, "failed");
+  assert.equal(failAccount.balance, 100_000);
+  assert.equal(creditsOf(failed).credits_charged, 0);
+  assert.equal(creditsOf(failed).credits_refunded, 2_000);
+
+  const openStore = memoryStore();
+  const openAccount = account();
+  const open = await create(openStore, openAccount, variant(), 4, "idem-open-01");
+  const processing = await reconcileOne(open, upstream([{ status: "running", progress: 30 }]), openStore, openAccount, now);
+  assert.equal(processing.status, "processing");
+  assert.equal(openAccount.ledger.filter((row) => row.type === "debit").length, 1);
+  assert.equal(creditsOf(processing).credits_charged, 0);
+
+  const successStore = memoryStore();
+  const successAccount = account();
+  const queued = await create(successStore, successAccount, variant(), 4, "idem-ok-0001");
+  const client = upstream([{ status: "succeeded", results: [{ url: "https://example.test/video.mp4" }], usage: { duration: 2 } }]);
+  const done = await reconcileOne(queued, client, successStore, successAccount, now);
+  const doneAgain = await reconcileOne(done, client, successStore, successAccount, now);
+  assert.equal(done.status, "succeeded");
+  assert.equal(doneAgain.charged_points, 1_000);
+  assert.equal(successAccount.ledger.filter((row) => row.reason === "video_settle_difference").length, 1);
+  assert.equal(successAccount.usage.length, 1);
+  assert.equal(successAccount.balance, 100_000 - 1_000);
+
+  const onceStore = memoryStore();
+  const onceAccount = account();
+  const onceJob = await create(onceStore, onceAccount, variant(), 2, "idem-fail-02");
+  const failPoll = upstream([{ status: "failed", error: "upstream failed" }]);
+  await reconcileOne(onceJob, failPoll, onceStore, onceAccount, now);
+  await reconcileOne((await onceStore.get(onceJob.id))!, failPoll, onceStore, onceAccount, now);
+  assert.equal(onceAccount.ledger.filter((row) => row.type === "refund").length, 1);
+  assert.equal(onceAccount.balance, 100_000);
+
+  const raceStore = memoryStore();
+  const raceAccount = account();
+  const raceJob = await create(raceStore, raceAccount, variant(), 2, "idem-race-01");
+  const racePoll = upstream([
+    { status: "succeeded", results: [{ url: "https://example.test/a.mp4" }], usage: { duration: 2 } },
+    { status: "succeeded", results: [{ url: "https://example.test/a.mp4" }], usage: { duration: 2 } },
+  ]);
+  await Promise.all([
+    reconcileOne(raceJob, racePoll, raceStore, raceAccount, now),
+    reconcileOne(raceJob, racePoll, raceStore, raceAccount, now),
+  ]);
+  assert.equal(raceAccount.ledger.filter((row) => row.type === "debit").length, 1);
+  assert.equal(raceAccount.usage.length, 1);
+  assert.equal(raceAccount.balance, 100_000 - 1_000);
+
+  const requestVariant = variant({ sale_unit: "per_request", sale_points_per_unit: 900, id: "variant-request" });
+  const requestAccount = account();
+  const requestJob = await create(memoryStore(), requestAccount, requestVariant, 3, "idem-req-001");
+  assert.equal(requestJob.reserved_points, 900);
+  assert.equal(chargedPointsForSuccess(requestJob, 1), 900);
+
+  const blocked = applyPoll({ ...queued, status: "processing" }, { status: "violation", progress: null, resultUrl: null, durationSeconds: null, error: "policy" }, now);
+  assert.equal(blocked.job.status, "blocked");
+  assert.equal(blocked.ledger[0]?.amount, queued.reserved_points);
+
+  const old = { ...queued, submitted_at: "2026-12-06T00:00:00.000Z", status: "processing" as const };
+  const timed = applyPoll(old, { status: "running", progress: 1, resultUrl: null, durationSeconds: null, error: null }, now);
+  assert.equal(timed.job.status, "timed_out");
+
+  const review = applyPoll(queued, { status: "unknown", progress: null, resultUrl: null, durationSeconds: null, error: null }, now);
+  assert.equal(review.job.status, "manual_review");
+  assert.equal(review.ledger.length, 0);
+
+  const missing = applyPoll(queued, { status: "succeeded", progress: 100, resultUrl: null, durationSeconds: 4, error: null }, now);
+  assert.equal(missing.job.status, "manual_review");
+  assert.equal(missing.job.error_code, "missing_result_url");
+
+  const recoveredStore = memoryStore();
+  const recoveredAccount = account();
+  const parked = await create(recoveredStore, recoveredAccount, variant(), 2, "idem-restart");
+  const resumed = await reconcileOne(parked, upstream([{ status: "succeeded", results: [{ url: "https://example.test/b.mp4" }], usage: { duration: 2 } }]), recoveredStore, recoveredAccount, now);
+  assert.equal(resumed.status, "succeeded");
+  assert.equal(publicCredits(resumed).credits_charged, resumed.charged_points);
+  assert.equal(recoveredAccount.usage[0]?.credits_charged, resumed.charged_points);
+
+  const body = buildGenerateBody({ model: "minimax-h3", prompt: "x", aspectRatio: "portrait", resolution: "480p", duration: 1 });
+  assert.equal(body.replyType, "async");
+  assert.equal(parseSubmit({ id: "task-1", status: "running" })?.upstreamJobId, "task-1");
+  assert.equal(parseSubmit({}), null);
+
+  assert.equal(isSellableVideoModel({
+    modelType: "video", enabled: true, visible: true, routeEnabled: true, upstreamConfigured: true,
+    variants: [{ enabled: true, sale_unit: "per_second", sale_points_per_unit: 500 }],
+  }), true);
+  assert.equal(isSellableVideoModel({
+    modelType: "other", enabled: true, visible: true, routeEnabled: true, upstreamConfigured: true,
+    variants: [{ enabled: true, sale_unit: "per_second", sale_points_per_unit: 500 }],
+  }), false);
+  assert.equal(isSellableVideoModel({
+    modelType: "video", enabled: true, visible: true, routeEnabled: false, upstreamConfigured: true,
+    variants: [{ enabled: true, sale_unit: "per_second", sale_points_per_unit: 500 }],
+  }), false);
+  const priced = videoMargin(500, 0.04, "per_second", "per_second");
+  assert.equal(priced.sale_rmb, 0.05);
+  assert.equal(priced.unit_margin_rmb, 0.01);
+  assert.equal(videoMargin(500, null, "per_second", null).cost_note, "成本待补录");
+  assert.equal(videoMargin(500, 0.04, "per_second", "per_request").cost_note, "成本待补录");
+
+  const batch = await reconcileVideoBatch({
+    jobs: [queued, { ...queued, id: "job-bad", upstream_job_id: "bad" }],
+    now,
+    concurrency: 2,
+    poll: async (job) => {
+      if (job.id === "job-bad") throw new Error("poll failed");
+      return { status: "running", progress: 5, resultUrl: null, durationSeconds: null, error: null };
+    },
+    persist: async () => undefined,
+  });
+  assert.equal(batch.errors, 1);
+  assert.equal(batch.updated, 1);
+
+  const sql = readFileSync(new URL("../supabase/migrations/0045_video_generation_billing.sql", import.meta.url), "utf8");
+  for (const name of ["reserve_video_credits", "settle_video_credits", "refund_video_credits", "video_model_variants", "video_generation_jobs"]) {
+    assert.ok(sql.includes(name), name);
+  }
+  assert.ok(sql.includes("insufficient_credits"));
+  assert.equal(sql.includes("sk-"), false);
+
+  const ledgerMatchesApi = (job: VideoJob, rows: VideoLedgerEntry[]) => {
+    const credits = publicCredits(job);
+    const debited = rows.filter((row) => row.type === "debit").reduce((sum, row) => sum + Math.abs(row.amount), 0);
+    const refunded = rows.filter((row) => row.type === "refund").reduce((sum, row) => sum + row.amount, 0);
+    assert.equal(debited, credits.credits_reserved);
+    assert.equal(refunded, credits.credits_refunded);
+    assert.equal(credits.credits_charged, job.status === "succeeded" ? job.charged_points : 0);
+  };
+  ledgerMatchesApi(done, successAccount.ledger);
+  ledgerMatchesApi(failed, failAccount.ledger);
+
+  console.log("TOK_VIDEO_E2E_UNIT_PASS");
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

@@ -49,6 +49,13 @@ import {
   getAdminMarginDashboard,
 } from "./adminMargin.js";
 import {
+  handleAdminVideoDashboard,
+  handleAdminVideoJobResolve,
+  handleAdminVideoReconcile,
+  handleAdminVideoVariantCreate,
+  handleAdminVideoVariantUpdate,
+} from "./adminVideo.js";
+import {
   listAdminCreditOrders,
   parseAdminCreditOrdersQuery,
 } from "./adminCreditOrders.js";
@@ -1015,6 +1022,12 @@ function marginErrorStatus(error: string): 400 | 404 | 500 {
   }
   return 400;
 }
+
+protectedAdminRoutes.get("/video", (c) => handleAdminVideoDashboard(c));
+protectedAdminRoutes.post("/video/variants", (c) => handleAdminVideoVariantCreate(c));
+protectedAdminRoutes.patch("/video/variants/:id", (c) => handleAdminVideoVariantUpdate(c));
+protectedAdminRoutes.post("/video/jobs/:id/:action", (c) => handleAdminVideoJobResolve(c));
+protectedAdminRoutes.post("/video/reconcile", (c) => handleAdminVideoReconcile(c));
 
 protectedAdminRoutes.get("/margin", async (c) => {
   try {
