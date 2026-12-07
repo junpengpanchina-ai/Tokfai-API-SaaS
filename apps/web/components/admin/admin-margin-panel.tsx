@@ -44,11 +44,11 @@ const COPY = {
     effective: "Cost effective",
     alert: "Alert",
     pendingLabel: "Cost pending",
-    priceMissing: "Retail missing",
+    priceMissing: "Retail price pending",
     zeroPrice: "Retail is 0",
     negativeLabel: "Negative margin",
     mismatch: "Units cannot be mixed",
-    unclassified: "Unclassified. Not treated as chat.",
+    unclassified: "Type pending confirmation. Not treated as chat.",
     noRetail: "—",
     purchaseTitle: "GRSAI purchase batch",
     paid: "Amount paid (CNY)",
@@ -69,7 +69,7 @@ const COPY = {
     perVideo: "Video amount (CNY)",
     videoUnit: "Video unit",
     perSecond: "Per second",
-    perGeneration: "Per generation",
+    perRequest: "Per request",
     effectiveFrom: "Effective from",
     source: "Source",
     saveCost: "Save cost",
@@ -81,6 +81,7 @@ const COPY = {
     perMillion: "CNY / 1M tokens",
     perImageUnit: "CNY / image",
     perSecondUnit: "CNY / second",
+    perRequestUnit: "CNY / request",
     perGenerationUnit: "CNY / generation",
     unspecified: "Unit pending",
   },
@@ -105,11 +106,11 @@ const COPY = {
     effective: "成本生效时间",
     alert: "提示",
     pendingLabel: "成本待补录",
-    priceMissing: "售价待补",
+    priceMissing: "售价待补录",
     zeroPrice: "售价为 0",
     negativeLabel: "负毛利",
     mismatch: "单位不能混算",
-    unclassified: "未分类，不按 Chat 计算",
+    unclassified: "类型待确认",
     noRetail: "—",
     purchaseTitle: "GRSAI 采购批次",
     paid: "实付人民币",
@@ -130,7 +131,7 @@ const COPY = {
     perVideo: "视频金额（人民币）",
     videoUnit: "视频计费单位",
     perSecond: "按秒",
-    perGeneration: "按次",
+    perRequest: "按次",
     effectiveFrom: "生效时间",
     source: "来源",
     saveCost: "保存成本",
@@ -142,6 +143,7 @@ const COPY = {
     perMillion: "人民币/100万 tokens",
     perImageUnit: "人民币/次",
     perSecondUnit: "人民币/秒",
+    perRequestUnit: "人民币/次",
     perGenerationUnit: "人民币/次",
     unspecified: "单位待定",
   },
@@ -393,8 +395,8 @@ export function AdminMarginPanel({
                 <label className="flex flex-col gap-1 text-sm">
                   {copy.videoUnit}
                   <select name="video_unit" className="h-10 rounded-md border bg-background px-3" required>
-                    <option value="second">{copy.perSecond}</option>
-                    <option value="generation">{copy.perGeneration}</option>
+                    <option value="per_second">{copy.perSecond}</option>
+                    <option value="per_request">{copy.perRequest}</option>
                   </select>
                 </label>
                 <Field name="video_rmb" label={copy.perVideo} />
@@ -457,6 +459,7 @@ function Field({
 function unitLabel(unit: string, copy: MarginCopy): string {
   if (unit === "rmb_per_million_tokens") return copy.perMillion;
   if (unit === "rmb_per_second") return copy.perSecondUnit;
+  if (unit === "rmb_per_request") return copy.perRequestUnit;
   if (unit === "rmb_per_generation") return copy.perGenerationUnit;
   if (unit === "unspecified") return copy.unspecified;
   return copy.perImageUnit;

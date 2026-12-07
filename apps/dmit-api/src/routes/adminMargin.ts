@@ -162,14 +162,22 @@ function dbRepo(): MarginRepo {
       return (data ?? []).map((row) => mapCost(row as Record<string, unknown>));
     },
     async listRetail() {
-      const { data, error } = await supabase()
-        .from("models")
-        .select(
-          "id, display_name, model_type, model_pricing(input_credits_per_million_tokens, output_credits_per_million_tokens, image_credits_per_generation)"
-        )
-        .order("id", { ascending: true });
-      if (error) throw new Error("margin_read_failed");
-      return (data ?? []).map((row) => {
+      const columns =
+        "id, display_name, model_type, model_pricing(input_credits_per_million_tokens, output_credits_per_million_tokens, image_credits_per_generation, cached_input_rmb_per_million_tokens)";
+      const withCached = await supabase().from("models").select(columns).order("id", { ascending: true });
+      const missingCached =
+        withCached.error != null &&
+        /cached_input_rmb_per_million_tokens/i.test(withCached.error.message ?? "");
+      const loaded = missingCached
+        ? await supabase()
+            .from("models")
+            .select(
+              "id, display_name, model_type, model_pricing(input_credits_per_million_tokens, output_credits_per_million_tokens, image_credits_per_generation)"
+            )
+            .order("id", { ascending: true })
+        : withCached;
+      if (loaded.error) throw new Error("margin_read_failed");
+      return (loaded.data ?? []).map((row) => {
         const record = row as Record<string, unknown>;
         const pricing = Array.isArray(record.model_pricing)
           ? (record.model_pricing[0] as Record<string, unknown> | undefined)
@@ -181,6 +189,9 @@ function dbRepo(): MarginRepo {
           input_credits_per_million_tokens: num(pricing?.input_credits_per_million_tokens),
           output_credits_per_million_tokens: num(pricing?.output_credits_per_million_tokens),
           image_credits_per_generation: num(pricing?.image_credits_per_generation),
+          cached_input_rmb_per_million_tokens: num(pricing?.cached_input_rmb_per_million_tokens),
+          video_sale_rmb: null,
+          video_sale_unit: null,
         };
         return retail;
       });

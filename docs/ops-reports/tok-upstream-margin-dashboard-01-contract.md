@@ -8,7 +8,7 @@ Tokfai 转售 GRSAI 模型。`/v1/models` 只说明上游有哪些货，不提�
 
 金额以人民币核算。看板是单位经济，不把充值金额当成收入，也不伪造实际营收。充值积分换算和 Chat/Image 扣费函数保持原样。
 
-售价读取 `model_pricing` 的现有数值，并按当前扣费代码同一读法换成人民币：大于 0 且小于 1 的数先视为人民币再乘 10000 得到积分，其余正数视为积分；人民币 = 积分 / 10000。这个换算只用于看板，不进入扣费函数。`model_pricing` 没有 cached 售价列，也没有视频售价列。cached 与视频售价显示为待补，不借用 input 或按次价格。
+Chat 的 input、output、cached 售价直接使用 `model_pricing` 里的人民币/100万 tokens，不按数值大小猜单位，也不再除以 10000。Image 的 `image_credits_per_generation` 是固定积分/次，看板人民币 = 积分 / 10000。Video 只有同时具备明确售价和 `per_second` 或 `per_request` 时才计算，并且只能和相同单位的成本比较。缺售价显示待补录。`other` 与 `unknown` 显示类型待确认，不进入 Chat 毛利。
 
 `other`、空值、`unknown` 以及其他非 chat/image/video 类型不得当成 Chat。视频按秒和按次不能混算。
 

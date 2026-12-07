@@ -889,7 +889,12 @@ export async function fetchAdminPricing(): Promise<AdminPricingRow[]> {
 
 export type AdminMarginComponent = {
   key: "input" | "output" | "cached" | "image" | "video";
-  unit: "rmb_per_million_tokens" | "rmb_per_generation" | "rmb_per_second" | "unspecified";
+  unit:
+    | "rmb_per_million_tokens"
+    | "rmb_per_generation"
+    | "rmb_per_second"
+    | "rmb_per_request"
+    | "unspecified";
   retail_rmb: number | null;
   cost_rmb: number | null;
   margin_rmb: number | null;

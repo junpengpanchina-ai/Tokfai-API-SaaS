@@ -14,7 +14,8 @@ import {
   saveCostVersion,
   savePurchase,
   selectEffectiveCost,
-  storedCreditsToRetailRmb,
+  chatRetailRmbPerMillion,
+  imageRetailRmbPerGeneration,
   unitCreditCostRmb,
   weightedAverageUnitCost,
   type CostVersion,
@@ -97,21 +98,23 @@ assert.equal(
 );
 assert.equal(weightedAverageUnitCost([]), null);
 
-assert.equal(storedCreditsToRetailRmb(0.9), 0.9);
-assert.equal(storedCreditsToRetailRmb(9000), 0.9);
-assert.equal(storedCreditsToRetailRmb(45000), 4.5);
-assert.equal(storedCreditsToRetailRmb(1400), 0.14);
-assert.equal(storedCreditsToRetailRmb(0), 0);
-assert.equal(storedCreditsToRetailRmb(null), null);
+assert.equal(chatRetailRmbPerMillion(0.9), 0.9);
+assert.equal(chatRetailRmbPerMillion(4.5), 4.5);
+assert.equal(chatRetailRmbPerMillion(0.05), 0.05);
+assert.equal(chatRetailRmbPerMillion(45000), 45000);
+assert.equal(imageRetailRmbPerGeneration(1400), 0.14);
+assert.equal(imageRetailRmbPerGeneration(0), 0);
+assert.equal(chatRetailRmbPerMillion(null), null);
+assert.equal(imageRetailRmbPerGeneration(null), null);
 
 const chatRetail: RetailRow = {
   model_id: "gpt-test",
   display_name: "GPT",
   model_type: "chat",
   input_credits_per_million_tokens: 0.9,
-  output_credits_per_million_tokens: 45000,
+  output_credits_per_million_tokens: 4.5,
   image_credits_per_generation: null,
-  cached_retail_rmb_per_million: 0.05,
+  cached_input_rmb_per_million_tokens: 0.05,
 };
 const chatCost: CostVersion = {
   id: "cost-chat",
@@ -130,13 +133,16 @@ const chatCost: CostVersion = {
   idempotency_key: "cost-1",
 };
 const chatQuote = quoteModel(chatRetail, chatCost);
+assert.equal(chatQuote.components.find((row) => row.key === "input")?.retail_rmb, 0.9);
+assert.equal(chatQuote.components.find((row) => row.key === "output")?.retail_rmb, 4.5);
+assert.equal(chatQuote.components.find((row) => row.key === "cached")?.retail_rmb, 0.05);
 assert.equal(chatQuote.components.find((row) => row.key === "input")?.margin_rmb, 0.5);
 assert.equal(chatQuote.components.find((row) => row.key === "output")?.margin_rmb, 2.5);
 assert.equal(chatQuote.components.find((row) => row.key === "cached")?.margin_rmb, 0.03);
 assert.equal(chatQuote.components.find((row) => row.key === "cached")?.margin_rate, 0.6);
 
 const cachedMissingRetail = quoteModel(
-  { ...chatRetail, cached_retail_rmb_per_million: null },
+  { ...chatRetail, cached_input_rmb_per_million_tokens: null },
   { ...chatCost, cached_rmb_per_million: 0.02 }
 );
 assert.equal(
@@ -177,7 +183,7 @@ const mixed = componentMargin({
   key: "video",
   unit: "rmb_per_second",
   retailUnit: "rmb_per_second",
-  costUnit: "rmb_per_generation",
+  costUnit: "rmb_per_request",
   retailRmb: 0.2,
   costRmb: 0.1,
 });
@@ -201,7 +207,7 @@ const videoQuote = quoteModel(
     input_rmb_per_million: null,
     output_rmb_per_million: null,
     cached_rmb_per_million: null,
-    video_unit: "second",
+    video_unit: "per_second",
     video_rmb_per_unit: 0.03,
   }
 );
@@ -210,6 +216,60 @@ assert.equal(videoQuote.components[0]?.price_missing, true);
 assert.equal(videoQuote.components[0]?.cost_rmb, 0.03);
 assert.equal(videoQuote.components[0]?.unit, "rmb_per_second");
 assert.equal(videoQuote.components[0]?.margin_rmb, null);
+assert.equal(videoQuote.components[0]?.unit_mismatch, false);
+
+const videoMatched = quoteModel(
+  {
+    model_id: "video-test",
+    display_name: "Video",
+    model_type: "video",
+    input_credits_per_million_tokens: 4.5,
+    output_credits_per_million_tokens: 4.5,
+    image_credits_per_generation: 1400,
+    video_sale_rmb: 0.2,
+    video_sale_unit: "per_second",
+  },
+  {
+    ...chatCost,
+    id: "cost-video-match",
+    model_id: "video-test",
+    cost_kind: "video",
+    input_rmb_per_million: null,
+    output_rmb_per_million: null,
+    cached_rmb_per_million: null,
+    video_unit: "per_second",
+    video_rmb_per_unit: 0.05,
+  }
+);
+assert.equal(videoMatched.components[0]?.retail_rmb, 0.2);
+assert.equal(videoMatched.components[0]?.margin_rmb, 0.15);
+assert.equal(videoMatched.components[0]?.unit, "rmb_per_second");
+
+const videoMixed = quoteModel(
+  {
+    model_id: "video-test",
+    display_name: "Video",
+    model_type: "video",
+    input_credits_per_million_tokens: null,
+    output_credits_per_million_tokens: null,
+    image_credits_per_generation: null,
+    video_sale_rmb: 1,
+    video_sale_unit: "per_request",
+  },
+  {
+    ...chatCost,
+    id: "cost-video-mix",
+    model_id: "video-test",
+    cost_kind: "video",
+    input_rmb_per_million: null,
+    output_rmb_per_million: null,
+    cached_rmb_per_million: null,
+    video_unit: "per_second",
+    video_rmb_per_unit: 0.05,
+  }
+);
+assert.equal(videoMixed.components[0]?.unit_mismatch, true);
+assert.equal(videoMixed.components[0]?.margin_rmb, null);
 
 const zeroPrice = quoteModel(
   {
@@ -255,7 +315,7 @@ for (const modelType of ["other", "unknown", null, "audio"]) {
       input_credits_per_million_tokens: 0.9,
       output_credits_per_million_tokens: 4.5,
       image_credits_per_generation: 1400,
-      cached_retail_rmb_per_million: 0.05,
+      cached_input_rmb_per_million_tokens: 0.05,
     },
     chatCost
   );
@@ -435,6 +495,10 @@ assert.equal(marginRoute.includes("SERVICE_ROLE"), false);
 
 const marginMath = readFileSync("apps/dmit-api/src/margin/upstreamMargin.ts", "utf8");
 assert.equal(marginMath.includes("priceCreditsFor"), false);
+assert.equal(marginMath.includes("storedCreditsToRetailRmb"), false);
+assert.equal(marginMath.includes("asComputeCredits"), false);
+assert.equal(marginMath.includes("value < 1"), false);
+assert.equal(marginMath.includes("value >= 1"), false);
 assert.equal(marginMath.includes("credit_orders"), false);
 assert.equal(marginMath.includes("executeChatCompletion"), false);
 

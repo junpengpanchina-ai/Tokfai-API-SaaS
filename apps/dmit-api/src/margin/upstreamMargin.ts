@@ -1,20 +1,21 @@
 /**
- * Unit-economics for GRSAI resale.
- * Retail RMB is a read-side mirror of the current credit conversion.
+ * Unit economics for GRSAI resale.
+ * Chat retail is the stored RMB rate. Image retail divides fixed points by 10,000.
  * This module must not be called from chat or image debit paths.
  */
 
-export const CREDITS_PER_RMB = 10_000;
+export const IMAGE_POINTS_PER_RMB = 10_000;
 export const MARGIN_PROVIDER = "grsai" as const;
 
 export type CostKind = "chat" | "image" | "video";
 export type CostSource = "manual" | "invoice" | "provider_statement";
-export type VideoUnit = "second" | "generation";
+export type VideoUnit = "per_second" | "per_request";
 export type QuoteFamily = "chat" | "image" | "video" | "unclassified";
 export type MarginUnit =
   | "rmb_per_million_tokens"
   | "rmb_per_generation"
   | "rmb_per_second"
+  | "rmb_per_request"
   | "unspecified";
 
 export type PurchaseDraft = {
@@ -64,8 +65,11 @@ export type RetailRow = {
   input_credits_per_million_tokens: number | null;
   output_credits_per_million_tokens: number | null;
   image_credits_per_generation: number | null;
-  /** Explicit cached retail RMB. model_pricing has no such column yet. */
-  cached_retail_rmb_per_million?: number | null;
+  /** Same unit as billing: RMB per 1,000,000 tokens. Column may be absent. */
+  cached_input_rmb_per_million_tokens?: number | null;
+  /** Set only when model_pricing has an explicit video sale price and unit. */
+  video_sale_rmb?: number | null;
+  video_sale_unit?: VideoUnit | null;
 };
 
 export type MarginComponent = {
@@ -140,7 +144,7 @@ export type MarginAuditSink = {
 
 const COST_KINDS = new Set<CostKind>(["chat", "image", "video"]);
 const COST_SOURCES = new Set<CostSource>(["manual", "invoice", "provider_statement"]);
-const VIDEO_UNITS = new Set<VideoUnit>(["second", "generation"]);
+const VIDEO_UNITS = new Set<VideoUnit>(["per_second", "per_request"]);
 
 export function roundRmb(value: number): number {
   if (!Number.isFinite(value)) {
@@ -177,13 +181,18 @@ export function weightedAverageUnitCost(
   return roundRmb(cost / credits);
 }
 
-/** Read-side only. Mirrors current billing: (0,1) is RMB, other positives are credits. */
-export function storedCreditsToRetailRmb(stored: number | null | undefined): number | null {
+/** Chat rates are already RMB per 1,000,000 tokens. Do not rescale by magnitude. */
+export function chatRetailRmbPerMillion(stored: number | null | undefined): number | null {
   if (stored == null) return null;
   if (!Number.isFinite(stored) || stored < 0) return null;
-  if (stored === 0) return 0;
-  const credits = stored > 0 && stored < 1 ? stored * CREDITS_PER_RMB : stored;
-  return roundRmb(credits / CREDITS_PER_RMB);
+  return roundRmb(stored);
+}
+
+/** Image column is fixed compute points per generation. */
+export function imageRetailRmbPerGeneration(points: number | null | undefined): number | null {
+  if (points == null) return null;
+  if (!Number.isFinite(points) || points < 0) return null;
+  return roundRmb(points / IMAGE_POINTS_PER_RMB);
 }
 
 export function componentMargin(input: {
@@ -286,33 +295,14 @@ export function quoteModel(retail: RetailRow, cost: CostVersion | null): ModelQu
           unit: "rmb_per_generation",
           retailUnit: "rmb_per_generation",
           costUnit: "rmb_per_generation",
-          retailRmb: storedCreditsToRetailRmb(retail.image_credits_per_generation),
+          retailRmb: imageRetailRmbPerGeneration(retail.image_credits_per_generation),
           costRmb: cost?.cost_kind === "image" ? cost.image_rmb_per_generation : null,
         }),
       ],
     };
   }
   if (family === "video") {
-    const videoUnit = cost?.cost_kind === "video" ? cost.video_unit : null;
-    const unit: MarginUnit =
-      videoUnit === "second"
-        ? "rmb_per_second"
-        : videoUnit === "generation"
-          ? "rmb_per_generation"
-          : "unspecified";
-    return {
-      ...header,
-      components: [
-        componentMargin({
-          key: "video",
-          unit,
-          retailUnit: unit,
-          costUnit: unit,
-          retailRmb: null,
-          costRmb: cost?.cost_kind === "video" ? cost.video_rmb_per_unit : null,
-        }),
-      ],
-    };
+    return { ...header, components: [videoComponent(retail, cost)] };
   }
   const chatCost = cost?.cost_kind === "chat" ? cost : null;
   return {
@@ -320,21 +310,63 @@ export function quoteModel(retail: RetailRow, cost: CostVersion | null): ModelQu
     components: [
       chatComponent(
         "input",
-        storedCreditsToRetailRmb(retail.input_credits_per_million_tokens),
+        chatRetailRmbPerMillion(retail.input_credits_per_million_tokens),
         chatCost?.input_rmb_per_million ?? null
       ),
       chatComponent(
         "output",
-        storedCreditsToRetailRmb(retail.output_credits_per_million_tokens),
+        chatRetailRmbPerMillion(retail.output_credits_per_million_tokens),
         chatCost?.output_rmb_per_million ?? null
       ),
       chatComponent(
         "cached",
-        retail.cached_retail_rmb_per_million ?? null,
+        chatRetailRmbPerMillion(retail.cached_input_rmb_per_million_tokens),
         chatCost?.cached_rmb_per_million ?? null
       ),
     ],
   };
+}
+
+function videoMarginUnit(unit: VideoUnit): MarginUnit {
+  return unit === "per_second" ? "rmb_per_second" : "rmb_per_request";
+}
+
+function explicitVideoSale(retail: RetailRow): { unit: VideoUnit; rmb: number } | null {
+  const unit = retail.video_sale_unit;
+  if (unit !== "per_second" && unit !== "per_request") return null;
+  const rmb = chatRetailRmbPerMillion(retail.video_sale_rmb);
+  if (rmb == null) return null;
+  return { unit, rmb };
+}
+
+function videoComponent(retail: RetailRow, cost: CostVersion | null): MarginComponent {
+  const sale = explicitVideoSale(retail);
+  const costUnit = cost?.cost_kind === "video" ? cost.video_unit : null;
+  const costRmb = cost?.cost_kind === "video" ? cost.video_rmb_per_unit : null;
+  if (!sale) {
+    const unit = costUnit ? videoMarginUnit(costUnit) : "unspecified";
+    return {
+      key: "video",
+      unit,
+      retail_rmb: null,
+      cost_rmb: costRmb,
+      margin_rmb: null,
+      margin_rate: null,
+      cost_pending: costRmb == null,
+      price_missing: true,
+      zero_price: false,
+      negative: false,
+      unit_mismatch: false,
+    };
+  }
+  return componentMargin({
+    key: "video",
+    unit: videoMarginUnit(sale.unit),
+    retailUnit: videoMarginUnit(sale.unit),
+    costUnit: costUnit ? videoMarginUnit(costUnit) : videoMarginUnit(sale.unit),
+    retailRmb: sale.rmb,
+    costRmb,
+  });
 }
 
 export function filterQuotes(

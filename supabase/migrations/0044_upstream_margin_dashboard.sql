@@ -118,7 +118,7 @@ begin
   ) then
     alter table public.model_cost_versions
       add constraint model_cost_versions_video_unit_chk
-      check (video_unit is null or video_unit in ('second', 'generation'));
+      check (video_unit is null or video_unit in ('per_second', 'per_request'));
   end if;
 end$$;
 
