@@ -138,7 +138,12 @@ export function applyPoll(job: VideoJob, poll: UpstreamPoll, now: Date): { job: 
       ledger: [],
     };
   }
-  if (poll.status === "violation") return refundJob(job, "blocked", "video_violation", now);
+  if (poll.status === "violation") {
+    return {
+      job: { ...job, status: "manual_review", provider_status: "violation", error_code: "video_violation_unconfirmed" },
+      ledger: [],
+    };
+  }
   if (poll.status === "failed") return refundJob(job, "failed", "video_upstream_failed", now);
   if (poll.status === "succeeded") {
     if (!poll.resultUrl) {

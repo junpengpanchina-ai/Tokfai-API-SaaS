@@ -51,6 +51,7 @@ import {
 import {
   handleAdminVideoDashboard,
   handleAdminVideoJobResolve,
+  handleAdminVideoProfitPolicy,
   handleAdminVideoReconcile,
   handleAdminVideoVariantCreate,
   handleAdminVideoVariantUpdate,
@@ -1028,6 +1029,7 @@ protectedAdminRoutes.post("/video/variants", (c) => handleAdminVideoVariantCreat
 protectedAdminRoutes.patch("/video/variants/:id", (c) => handleAdminVideoVariantUpdate(c));
 protectedAdminRoutes.post("/video/jobs/:id/:action", (c) => handleAdminVideoJobResolve(c));
 protectedAdminRoutes.post("/video/reconcile", (c) => handleAdminVideoReconcile(c));
+protectedAdminRoutes.post("/video/profit-policy", (c) => handleAdminVideoProfitPolicy(c));
 
 protectedAdminRoutes.get("/margin", async (c) => {
   try {

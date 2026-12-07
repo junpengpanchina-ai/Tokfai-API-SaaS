@@ -57,6 +57,11 @@ function assertLiveBudget() {
   const key = process.env.TOKFAI_TEST_API_KEY?.trim();
   const pointsPerUnit = Number(process.env.TOKFAI_VIDEO_SMOKE_POINTS_PER_UNIT);
   const saleUnit = process.env.TOKFAI_VIDEO_SMOKE_SALE_UNIT?.trim();
+  const cohort = String(process.env.TOKFAI_VIDEO_TEST_USER_IDS ?? "").split(",").map((item) => item.trim()).filter(Boolean);
+  if (cohort.length === 0) {
+    console.error("live video smoke requires TOKFAI_VIDEO_TEST_USER_IDS, and the API key must belong to one of those users");
+    process.exit(1);
+  }
   if (!key || !model || !variant || !Number.isFinite(max) || max <= 0 || !Number.isFinite(pointsPerUnit) || pointsPerUnit <= 0) {
     console.error("live video smoke requires model, variant, points per unit, API key, and a positive MAX_POINTS");
     process.exit(1);

@@ -1512,16 +1512,25 @@ export type AdminVideoVariant = {
   sale_unit: "per_second" | "per_request";
   sale_points_per_unit: number;
   enabled: boolean;
-  sale_rmb: number;
-  cost_rmb: number | null;
-  unit_margin_rmb: number | null;
-  margin_rate: number | null;
-  cost_note: string | null;
+  upstream_cost_rmb: number | null;
+  max_active_points_per_rmb: number | null;
+  floor_revenue_rmb: number | null;
+  floor_gross_profit_rmb: number | null;
+  floor_gross_margin: number | null;
+  target_gross_margin: number;
+  min_safe_sale_points: number | null;
+  suggested_sale_points: number | null;
+  allow_enable: boolean;
+  blocks: string[];
 };
 
 export type AdminVideoDashboard = {
   route_enabled: boolean;
   upstream_configured: boolean;
+  target_gross_margin: number;
+  max_active_points_per_rmb: number | null;
+  smoke_passed: boolean;
+  billing_consistency_clear: boolean;
   summary: {
     success_rate: number | null;
     processing: number;

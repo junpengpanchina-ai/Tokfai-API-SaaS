@@ -142,7 +142,7 @@ export function AdminVideoPanel({ initial, debug }: { initial: AdminVideoDashboa
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b text-left">
-              <th>{copy.model}</th><th>{copy.resolution}</th><th>{copy.unit}</th><th>{copy.points}</th><th>{copy.rmb}</th><th>{copy.cost}</th><th>{copy.margin}</th><th>{copy.rate}</th><th>{copy.enabled}</th>
+              <th>{copy.model}</th><th>{copy.resolution}</th><th>{copy.unit}</th><th>{copy.points}</th><th>成本</th><th>积分/元</th><th>保守收入</th><th>保守毛利</th><th>毛利率</th><th>最低积分</th><th>建议积分</th><th>可启用</th><th>{copy.enabled}</th>
             </tr>
           </thead>
           <tbody>
@@ -157,10 +157,14 @@ export function AdminVideoPanel({ initial, debug }: { initial: AdminVideoDashboa
                     <Button type="submit" size="sm">{copy.save}</Button>
                   </form>
                 </td>
-                <td>{variant.sale_rmb}</td>
-                <td>{variant.cost_note ?? variant.cost_rmb}</td>
-                <td>{variant.unit_margin_rmb ?? "—"}</td>
-                <td>{variant.margin_rate == null ? "—" : `${Math.round(variant.margin_rate * 100)}%`}</td>
+                <td>{variant.upstream_cost_rmb ?? "—"}</td>
+                <td>{variant.max_active_points_per_rmb ?? "—"}</td>
+                <td>{variant.floor_revenue_rmb ?? "—"}</td>
+                <td>{variant.floor_gross_profit_rmb ?? "—"}</td>
+                <td>{variant.floor_gross_margin == null ? "—" : `${Math.round(variant.floor_gross_margin * 100)}%`}</td>
+                <td>{variant.min_safe_sale_points ?? "—"}</td>
+                <td>{variant.suggested_sale_points ?? "—"}</td>
+                <td>{variant.allow_enable ? "是" : variant.blocks.join(", ")}</td>
                 <td>
                   <Badge variant={variant.enabled ? "default" : "secondary"}>{variant.enabled ? copy.on : copy.off}</Badge>
                   <Button type="button" size="sm" variant="ghost" onClick={() => void toggle(variant.id, variant.enabled)}>

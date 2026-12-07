@@ -91,6 +91,7 @@ create index if not exists video_generation_jobs_open_idx
   on public.video_generation_jobs (status, created_at)
   where status in ('reserved', 'submitted', 'processing', 'manual_review');
 
+-- Draft only. 500/700/1500 points are not cleared for sale.
 insert into public.models (id, display_name, provider, model_type, enabled, visible)
 values ('minimax-h3', 'MiniMax H3', 'grsai', 'video', false, false)
 on conflict (id) do nothing;
@@ -123,7 +124,7 @@ create or replace function public.reserve_video_credits(
 ) returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = pg_catalog, public
 as $$
 declare
   v_existing public.video_generation_jobs%rowtype;
@@ -132,6 +133,12 @@ declare
   v_expected numeric;
   v_balance numeric;
 begin
+  if p_user_id is null or p_job_id is null or p_idempotency_key is null or length(trim(p_idempotency_key)) < 8 then
+    raise exception 'invalid_reserve_identity' using errcode = '22023';
+  end if;
+  if p_points is null or p_points <= 0 or p_duration is null or p_duration <= 0 then
+    raise exception 'invalid_reserve_amount' using errcode = '22023';
+  end if;
   select * into v_existing
   from public.video_generation_jobs
   where user_id = p_user_id and idempotency_key = p_idempotency_key
@@ -201,13 +208,16 @@ create or replace function public.settle_video_credits(
 ) returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = pg_catalog, public
 as $$
 declare
   v_job public.video_generation_jobs%rowtype;
   v_refund numeric;
   v_balance numeric;
 begin
+  if p_job_id is null or p_charged is null or p_charged <= 0 then
+    raise exception 'invalid_charge' using errcode = '22023';
+  end if;
   select * into v_job from public.video_generation_jobs where id = p_job_id for update;
   if not found then
     raise exception 'job_not_found' using errcode = 'P0002';
@@ -218,7 +228,7 @@ begin
   if p_result_url is null or length(trim(p_result_url)) = 0 then
     raise exception 'missing_result_url' using errcode = '22023';
   end if;
-  if p_charged < 0 or p_charged > v_job.reserved_points then
+  if p_charged > v_job.reserved_points then
     raise exception 'invalid_charge' using errcode = '22023';
   end if;
   v_refund := v_job.reserved_points - p_charged - v_job.refunded_points;
@@ -256,13 +266,16 @@ create or replace function public.refund_video_credits(
 ) returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = pg_catalog, public
 as $$
 declare
   v_job public.video_generation_jobs%rowtype;
   v_refund numeric;
   v_balance numeric;
 begin
+  if p_job_id is null then
+    raise exception 'invalid_refund_job' using errcode = '22023';
+  end if;
   if p_status not in ('failed', 'blocked', 'timed_out') then
     raise exception 'invalid_refund_status' using errcode = '22023';
   end if;
@@ -274,6 +287,9 @@ begin
     return jsonb_build_object('replayed', true, 'charged_points', v_job.charged_points, 'refunded_points', v_job.refunded_points);
   end if;
   v_refund := v_job.reserved_points - v_job.refunded_points - v_job.charged_points;
+  if v_refund < 0 then
+    raise exception 'invalid_refund_amount' using errcode = '22023';
+  end if;
   if v_refund > 0 then
     update public.profiles
     set credits_balance = credits_balance + v_refund,
@@ -312,3 +328,133 @@ revoke all on table public.video_model_variants from public, anon, authenticated
 revoke all on table public.video_generation_jobs from public, anon, authenticated;
 grant all on table public.video_model_variants to service_role;
 grant all on table public.video_generation_jobs to service_role;
+
+-- No client policy can update billing columns. service_role bypasses RLS and is the only writer.
+comment on table public.video_generation_jobs is
+  'Service-role billing state. Clients cannot select or update reserved, charged, or refunded points.';
+
+create table if not exists public.video_profit_policy (
+  id text primary key,
+  target_gross_margin numeric(8, 6) not null,
+  updated_at timestamptz not null default now(),
+  constraint video_profit_policy_margin_chk check (target_gross_margin > 0 and target_gross_margin < 0.80)
+);
+insert into public.video_profit_policy (id, target_gross_margin)
+values ('default', 0.20)
+on conflict (id) do nothing;
+
+create table if not exists public.video_rollout_gate (
+  id text primary key,
+  last_smoke_passed_at timestamptz,
+  billing_consistency_clear boolean not null default false,
+  updated_at timestamptz not null default now()
+);
+insert into public.video_rollout_gate (id, last_smoke_passed_at, billing_consistency_clear)
+values ('default', null, false)
+on conflict (id) do nothing;
+
+alter table public.video_profit_policy enable row level security;
+alter table public.video_rollout_gate enable row level security;
+revoke all on table public.video_profit_policy from public, anon, authenticated;
+revoke all on table public.video_rollout_gate from public, anon, authenticated;
+grant all on table public.video_profit_policy to service_role;
+grant all on table public.video_rollout_gate to service_role;
+
+create or replace function public.video_variant_profit_block(
+  p_model_id text,
+  p_sale_unit text,
+  p_sale_points numeric
+) returns text
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  v_target numeric;
+  v_rate numeric;
+  v_cost numeric;
+  v_revenue numeric;
+  v_profit numeric;
+  v_min numeric;
+begin
+  if p_sale_unit is null or p_sale_unit not in ('per_second', 'per_request') then
+    return 'sale_unit_missing';
+  end if;
+  if p_sale_points is null or p_sale_points <= 0 then
+    return 'sale_price_missing';
+  end if;
+  select max(credits * 100.0 / amount_cents) into v_rate
+  from public.recharge_plans
+  where enabled is true
+    and visible is true
+    and archived_at is null
+    and lower(coalesce(currency, 'cny')) = 'cny'
+    and amount_cents > 0
+    and credits > 0;
+  if v_rate is null or v_rate <= 0 then
+    return 'recharge_plan_missing';
+  end if;
+  select video_rmb_per_unit into v_cost
+  from public.model_cost_versions
+  where model_id = p_model_id
+    and cost_kind = 'video'
+    and video_unit = p_sale_unit
+    and video_rmb_per_unit > 0
+  order by effective_from desc nulls last
+  limit 1;
+  if v_cost is null then
+    return 'upstream_cost_missing';
+  end if;
+  select target_gross_margin into v_target from public.video_profit_policy where id = 'default';
+  if v_target is null or v_target <= 0 or v_target >= 0.80 then
+    v_target := 0.20;
+  end if;
+  v_revenue := p_sale_points / v_rate;
+  v_profit := v_revenue - v_cost;
+  if v_profit <= 0 then
+    return 'negative_margin';
+  end if;
+  v_min := ceil(v_cost / (1 - v_target) * v_rate);
+  if p_sale_points < v_min then
+    return 'margin_below_floor';
+  end if;
+  return null;
+end;
+$$;
+
+revoke all on function public.video_variant_profit_block(text, text, numeric) from public, anon, authenticated;
+grant execute on function public.video_variant_profit_block(text, text, numeric) to service_role;
+
+create or replace function public.video_variant_enforce_profit()
+returns trigger
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  v_block text;
+begin
+  if new.enabled is true then
+    v_block := public.video_variant_profit_block(new.model_id, new.sale_unit, new.sale_points_per_unit);
+    if v_block is not null then
+      raise exception '%', v_block using errcode = '22023';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists video_variant_enforce_profit on public.video_model_variants;
+create trigger video_variant_enforce_profit
+  before insert or update on public.video_model_variants
+  for each row
+  execute function public.video_variant_enforce_profit();
+
+revoke all on function public.video_variant_enforce_profit() from public, anon, authenticated;
+
+update public.video_model_variants
+set enabled = false, updated_at = now()
+where model_id = 'minimax-h3'
+  and variant_key in ('480p', '768p', '1080p')
+  and sale_points_per_unit in (500, 700, 1500)
+  and enabled is true;

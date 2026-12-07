@@ -5,7 +5,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-import { isSellableVideoModel, videoMargin } from "../apps/dmit-api/src/video/videoCatalog.ts";
+import { isSellableVideoModel } from "../apps/dmit-api/src/video/videoCatalog.ts";
+import {
+  decideVideoAccess,
+  evaluateVideoProfit,
+  maxActivePointsPerRmb,
+  minSafeSalePoints,
+  type RechargePlanRateInput,
+} from "../apps/dmit-api/src/video/videoProfit.ts";
 import { buildGenerateBody, parsePoll, parseSubmit } from "../apps/dmit-api/src/video/videoGrsaiAdapter.ts";
 import { reconcileVideoBatch } from "../apps/dmit-api/src/video/videoJobReconciler.ts";
 import {
@@ -204,8 +211,9 @@ async function main() {
   assert.equal(chargedPointsForSuccess(requestJob, 1), 900);
 
   const blocked = applyPoll({ ...queued, status: "processing" }, { status: "violation", progress: null, resultUrl: null, durationSeconds: null, error: "policy" }, now);
-  assert.equal(blocked.job.status, "blocked");
-  assert.equal(blocked.ledger[0]?.amount, queued.reserved_points);
+  assert.equal(blocked.job.status, "manual_review");
+  assert.equal(blocked.job.error_code, "video_violation_unconfirmed");
+  assert.equal(blocked.ledger.length, 0);
 
   const old = { ...queued, submitted_at: "2026-12-06T00:00:00.000Z", status: "processing" as const };
   const timed = applyPoll(old, { status: "running", progress: 1, resultUrl: null, durationSeconds: null, error: null }, now);
@@ -244,11 +252,70 @@ async function main() {
     modelType: "video", enabled: true, visible: true, routeEnabled: false, upstreamConfigured: true,
     variants: [{ enabled: true, sale_unit: "per_second", sale_points_per_unit: 500 }],
   }), false);
-  const priced = videoMargin(500, 0.04, "per_second", "per_second");
-  assert.equal(priced.sale_rmb, 0.05);
-  assert.equal(priced.unit_margin_rmb, 0.01);
-  assert.equal(videoMargin(500, null, "per_second", null).cost_note, "成本待补录");
-  assert.equal(videoMargin(500, 0.04, "per_second", "per_request").cost_note, "成本待补录");
+  const catalogPlans: RechargePlanRateInput[] = [
+    { amount_cents: 1000, credits: 100_000, currency: "cny", enabled: true, visible: true, archived_at: null },
+    { amount_cents: 2000, credits: 220_000, currency: "cny", enabled: true, visible: true, archived_at: null },
+    { amount_cents: 4900, credits: 563_500, currency: "cny", enabled: true, visible: true, archived_at: null },
+    { amount_cents: 9900, credits: 1_188_000, currency: "cny", enabled: true, visible: true, archived_at: null },
+    { amount_cents: 49900, credits: 5_988_000, currency: "cny", enabled: true, visible: true, archived_at: null },
+    { amount_cents: 99900, credits: 11_988_000, currency: "cny", enabled: true, visible: true, archived_at: null },
+    { amount_cents: 1000, credits: 9_000_000, currency: "cny", enabled: false, visible: true, archived_at: null },
+  ];
+  const rate = maxActivePointsPerRmb(catalogPlans);
+  assert.equal(rate, Math.max(...catalogPlans.filter((plan) => plan.enabled).map((plan) => (plan.credits * 100) / plan.amount_cents)));
+  assert.equal(minSafeSalePoints(0.05, 0.2, rate!), 750);
+  assert.equal(minSafeSalePoints(0.07, 0.2, rate!), 1050);
+  assert.equal(minSafeSalePoints(0.15, 0.2, rate!), 2250);
+  const richer = maxActivePointsPerRmb([{ amount_cents: 1000, credits: 150_000, currency: "cny", enabled: true, visible: true, archived_at: null }]);
+  assert.notEqual(richer, rate);
+  assert.equal(minSafeSalePoints(0.05, 0.2, richer!), 938);
+
+  const gate = {
+    plans: catalogPlans,
+    targetGrossMargin: 0.2,
+    routeEnabled: true,
+    upstreamConfigured: true,
+    protocolConfirmed: true,
+    saleUnit: "per_second" as const,
+    costUnit: "per_second" as const,
+  };
+  const loss = evaluateVideoProfit({ ...gate, salePoints: 500, upstreamCostRmb: 0.05 });
+  assert.equal(loss.allow_enable, false);
+  assert.ok(loss.blocks.includes("negative_margin"));
+  const below = evaluateVideoProfit({ ...gate, salePoints: 749, upstreamCostRmb: 0.05 });
+  assert.ok(below.blocks.includes("margin_below_floor"));
+  const exact = evaluateVideoProfit({ ...gate, salePoints: 750, upstreamCostRmb: 0.05 });
+  assert.equal(exact.allow_enable, true);
+  assert.equal(exact.floor_gross_margin, 0.2);
+  assert.equal(evaluateVideoProfit({ ...gate, salePoints: 750, upstreamCostRmb: null }).blocks.includes("upstream_cost_missing"), true);
+  assert.equal(evaluateVideoProfit({ ...gate, plans: [], salePoints: 750, upstreamCostRmb: 0.05 }).blocks.includes("recharge_plan_missing"), true);
+  assert.equal(evaluateVideoProfit({ ...gate, salePoints: 750, upstreamCostRmb: 0.05, routeEnabled: false }).allow_enable, false);
+
+  const hiddenBase = {
+    routeEnabled: true,
+    modelFound: true,
+    modelEnabled: true,
+    modelVisible: false,
+    variantEnabled: true,
+    profitAllowsSale: true,
+    upstreamConfigured: true,
+    protocolConfirmed: true,
+    smokePassed: false,
+    billingClear: false,
+    testUserIds: ["user-canary"],
+  };
+  assert.equal(decideVideoAccess({ ...hiddenBase, userId: "user-canary" }).mode, "canary");
+  assert.equal(decideVideoAccess({ ...hiddenBase, userId: "user-public" }).code, "variant_not_found");
+  assert.equal(decideVideoAccess({ ...hiddenBase, userId: "user-canary", routeEnabled: false }).code, "route_disabled");
+  assert.equal(decideVideoAccess({ ...hiddenBase, userId: "user-public", modelFound: false }).code, "variant_not_found");
+  assert.equal(decideVideoAccess({
+    ...hiddenBase,
+    userId: "user-public",
+    modelVisible: true,
+    smokePassed: true,
+    billingClear: true,
+  }).mode, "public");
+  assert.equal("skip_billing" in decideVideoAccess({ ...hiddenBase, userId: "user-canary" }), false);
 
   const batch = await reconcileVideoBatch({
     jobs: [queued, { ...queued, id: "job-bad", upstream_job_id: "bad" }],
@@ -269,6 +336,20 @@ async function main() {
   }
   assert.ok(sql.includes("insufficient_credits"));
   assert.equal(sql.includes("sk-"), false);
+  assert.ok(sql.includes("set search_path = pg_catalog, public"));
+  assert.ok(sql.includes("revoke all on function public.reserve_video_credits"));
+  assert.ok(sql.includes("to service_role"));
+  const grants = sql.split("\n").filter((line) => line.toLowerCase().includes("grant execute"));
+  assert.ok(grants.length > 0);
+  assert.ok(grants.every((line) => line.includes("service_role") && !line.includes("anon") && !line.includes("authenticated")));
+  assert.ok(sql.includes("p_points is null or p_points <= 0"));
+  assert.ok(sql.includes("p_charged is null or p_charged <= 0"));
+  assert.ok(sql.includes("video_variant_profit_block"));
+  assert.ok(sql.includes("enabled = false"));
+  const profitSource = readFileSync(new URL("../apps/dmit-api/src/video/videoProfit.ts", import.meta.url), "utf8");
+  assert.equal(profitSource.includes("12000"), false);
+  assert.equal(profitSource.includes("20000"), false);
+  assert.equal(profitSource.includes("10_000"), false);
 
   const ledgerMatchesApi = (job: VideoJob, rows: VideoLedgerEntry[]) => {
     const credits = publicCredits(job);

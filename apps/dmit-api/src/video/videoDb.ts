@@ -3,7 +3,16 @@ import { randomUUID } from "node:crypto";
 import { ApiError } from "../errors.js";
 import { recordAdminAuditLog } from "../lib/adminAuditLog.js";
 import { supabase } from "../supabase.js";
-import { isSellableVariant, isSellableVideoModel, videoListItem, videoMargin } from "./videoCatalog.js";
+import { videoListItem } from "./videoCatalog.js";
+import {
+  assertTargetGrossMargin,
+  decideVideoAccess,
+  evaluateVideoProfit,
+  parseVideoTestUserIds,
+  profitMathAllows,
+  type RechargePlanRateInput,
+  type VideoProfitQuote,
+} from "./videoProfit.js";
 import { createVideoGrsaiClient, hashPrompt, videoGenerationEnabled, videoUpstreamConfigured, type VideoGenerateRequest } from "./videoGrsaiAdapter.js";
 import { reconcileVideoBatch } from "./videoJobReconciler.js";
 import {
@@ -108,6 +117,52 @@ export function publicVideoJob(job: VideoJob, variantKey: string) {
   };
 }
 
+type PlanRow = RechargePlanRateInput;
+type CostRow = { model_id: string; video_unit: string | null; video_rmb_per_unit: number | null; effective_from: string | null };
+
+function protocolConfirmed(modelId: string, provider: string | null): boolean {
+  return modelId === "minimax-h3" && provider === "grsai";
+}
+
+async function loadProfitContext() {
+  const [{ data: plans }, { data: policy }, { data: rollout }, { data: costs }] = await Promise.all([
+    supabase().from("recharge_plans").select("amount_cents, credits, currency, enabled, visible, archived_at"),
+    supabase().from("video_profit_policy").select("target_gross_margin").eq("id", "default").maybeSingle(),
+    supabase().from("video_rollout_gate").select("last_smoke_passed_at, billing_consistency_clear").eq("id", "default").maybeSingle(),
+    supabase().from("model_cost_versions").select("model_id, video_unit, video_rmb_per_unit, effective_from").eq("cost_kind", "video"),
+  ]);
+  const configured = Number(policy?.target_gross_margin ?? process.env.TOKFAI_VIDEO_TARGET_GROSS_MARGIN ?? 0.2);
+  const target = configured > 0 && configured < 0.8 ? configured : 0.2;
+  return {
+    plans: (plans ?? []) as PlanRow[],
+    costs: (costs ?? []) as CostRow[],
+    target,
+    smokePassed: Boolean(rollout?.last_smoke_passed_at),
+    billingClear: Boolean(rollout?.billing_consistency_clear),
+  };
+}
+
+function latestCost(costs: CostRow[], modelId: string, saleUnit: string | null): CostRow | undefined {
+  return costs
+    .filter((row) => row.model_id === modelId && row.video_unit === saleUnit)
+    .sort((a, b) => String(b.effective_from).localeCompare(String(a.effective_from)))[0];
+}
+
+function quoteVariant(variant: { model_id: string; provider: string | null; sale_unit: string | null; sale_points_per_unit: number | null }, context: Awaited<ReturnType<typeof loadProfitContext>>): VideoProfitQuote {
+  const cost = latestCost(context.costs, variant.model_id, variant.sale_unit);
+  return evaluateVideoProfit({
+    salePoints: variant.sale_points_per_unit,
+    saleUnit: variant.sale_unit,
+    upstreamCostRmb: cost?.video_rmb_per_unit == null ? null : num(cost.video_rmb_per_unit),
+    costUnit: cost?.video_unit ?? null,
+    plans: context.plans,
+    targetGrossMargin: context.target,
+    routeEnabled: videoGenerationEnabled(),
+    upstreamConfigured: videoUpstreamConfigured(),
+    protocolConfirmed: protocolConfirmed(variant.model_id, variant.provider),
+  });
+}
+
 async function loadVariant(modelId: string, resolution: string): Promise<VideoVariant | null> {
   const { data, error } = await supabase()
     .from("video_model_variants")
@@ -129,7 +184,7 @@ export async function createCustomerVideo(input: {
   body: Record<string, unknown>;
 }): Promise<ReturnType<typeof publicVideoJob>> {
   if (!videoGenerationEnabled()) {
-    throw new ApiError({ status: 404, message: "Video generation is not enabled.", code: "video_route_disabled" });
+    throw new ApiError({ status: 404, message: "Video generation is not enabled.", code: "route_disabled" });
   }
   if (!IDEMPOTENCY.test(input.idempotencyKey)) {
     throw new ApiError({ status: 400, message: "Idempotency-Key is required.", code: "missing_idempotency_key" });
@@ -138,8 +193,25 @@ export async function createCustomerVideo(input: {
   const resolution = String(input.body.resolution ?? "").trim();
   const duration = Number(input.body.duration);
   const variant = await loadVariant(model, resolution);
-  if (!variant || !isSellableVariant(variant)) {
-    throw new ApiError({ status: 400, message: "That video specification is not for sale.", code: "variant_not_found" });
+  const { data: modelRow } = await supabase().from("models").select("model_type, enabled, visible, provider").eq("id", model).maybeSingle();
+  const context = await loadProfitContext();
+  const quote = variant ? quoteVariant({ ...variant, provider: variant.provider }, context) : null;
+  const access = decideVideoAccess({
+    userId: input.userId,
+    routeEnabled: true,
+    modelFound: modelRow?.model_type === "video" && Boolean(variant),
+    modelEnabled: Boolean(modelRow?.enabled),
+    modelVisible: Boolean(modelRow?.visible),
+    variantEnabled: Boolean(variant?.enabled),
+    profitAllowsSale: quote ? profitMathAllows(quote) : false,
+    upstreamConfigured: videoUpstreamConfigured(),
+    protocolConfirmed: protocolConfirmed(model, variant?.provider ?? null),
+    smokePassed: context.smokePassed,
+    billingClear: context.billingClear,
+    testUserIds: parseVideoTestUserIds(process.env.TOKFAI_VIDEO_TEST_USER_IDS),
+  });
+  if (!access.allowed || !variant) {
+    throw new ApiError({ status: 404, message: "That video specification is not for sale.", code: access.code });
   }
   const command: VideoCreateCommand = {
     userId: input.userId,
@@ -280,18 +352,29 @@ export async function runVideoReconcileCycle(limit = 20) {
 
 export async function listPublicVideoModels() {
   if (!videoGenerationEnabled() || !videoUpstreamConfigured()) return [];
-  const { data: models, error } = await supabase().from("models").select("id, display_name, enabled, visible, model_type").eq("model_type", "video");
+  const { data: models, error } = await supabase().from("models").select("id, display_name, enabled, visible, model_type, provider").eq("model_type", "video");
   if (error || !models) return [];
-  const { data: variants } = await supabase().from("video_model_variants").select("model_id, enabled, sale_unit, sale_points_per_unit");
-  const rows = (variants ?? []) as Array<{ model_id: string; enabled: boolean; sale_unit: string | null; sale_points_per_unit: number | null }>;
-  return (models as Array<{ id: string; display_name: string | null; enabled: boolean; visible: boolean; model_type: string | null }>)
-    .filter((model) => isSellableVideoModel({
-      modelType: model.model_type,
-      enabled: model.enabled,
-      visible: model.visible,
-      routeEnabled: true,
-      upstreamConfigured: true,
-      variants: rows.filter((row) => row.model_id === model.id),
+  const { data: variants } = await supabase().from("video_model_variants").select("model_id, provider, enabled, sale_unit, sale_points_per_unit");
+  const context = await loadProfitContext();
+  const rows = (variants ?? []) as Array<{ model_id: string; provider: string | null; enabled: boolean; sale_unit: string | null; sale_points_per_unit: number | null }>;
+  return (models as Array<{ id: string; display_name: string | null; enabled: boolean; visible: boolean; model_type: string | null; provider: string | null }>)
+    .filter((model) => rows.some((variant) => {
+      if (variant.model_id !== model.id) return false;
+      const quote = quoteVariant(variant, context);
+      return decideVideoAccess({
+        userId: "public-catalog",
+        routeEnabled: true,
+        modelFound: true,
+        modelEnabled: model.enabled,
+        modelVisible: model.visible,
+        variantEnabled: variant.enabled,
+        profitAllowsSale: profitMathAllows(quote),
+        upstreamConfigured: videoUpstreamConfigured(),
+        protocolConfirmed: protocolConfirmed(model.id, variant.provider ?? model.provider),
+        smokePassed: context.smokePassed,
+        billingClear: context.billingClear,
+        testUserIds: [],
+      }).allowed;
     }))
     .map((model) => videoListItem(model));
 }
@@ -324,14 +407,13 @@ type AuditContext = {
 };
 
 export async function getAdminVideoDashboard() {
-  const [{ data: variants }, { data: models }, { data: costs }, { data: jobs }] = await Promise.all([
+  const context = await loadProfitContext();
+  const [{ data: variants }, { data: models }, { data: jobs }] = await Promise.all([
     supabase().from("video_model_variants").select("*").order("model_id"),
     supabase().from("models").select("id, display_name, provider, model_type, enabled, visible").eq("model_type", "video"),
-    supabase().from("model_cost_versions").select("model_id, video_unit, video_rmb_per_unit, effective_from").eq("cost_kind", "video"),
     supabase().from("video_generation_jobs").select("id, status, model_id, reserved_points, error_code, created_at").order("created_at", { ascending: false }).limit(200),
   ]);
   const modelRows = (models ?? []) as Array<{ id: string; display_name: string | null; provider: string | null; enabled: boolean; visible: boolean }>;
-  const costRows = (costs ?? []) as Array<{ model_id: string; video_unit: string | null; video_rmb_per_unit: number | null; effective_from: string | null }>;
   const jobRows = (jobs ?? []) as Array<{ id: string; status: string; model_id: string | null; reserved_points: number | string | null; error_code: string | null; created_at: string }>;
   const terminal = jobRows.filter((job) => ["succeeded", "failed", "blocked", "timed_out", "refunded"].includes(job.status));
   const succeeded = terminal.filter((job) => job.status === "succeeded").length;
@@ -342,6 +424,20 @@ export async function getAdminVideoDashboard() {
   return {
     route_enabled: videoGenerationEnabled(),
     upstream_configured: videoUpstreamConfigured(),
+    target_gross_margin: context.target,
+    max_active_points_per_rmb: context.plans.length ? evaluateVideoProfit({
+      salePoints: null,
+      saleUnit: null,
+      upstreamCostRmb: null,
+      costUnit: null,
+      plans: context.plans,
+      targetGrossMargin: context.target,
+      routeEnabled: videoGenerationEnabled(),
+      upstreamConfigured: videoUpstreamConfigured(),
+      protocolConfirmed: false,
+    }).max_active_points_per_rmb : null,
+    smoke_passed: context.smokePassed,
+    billing_consistency_clear: context.billingClear,
     summary: {
       success_rate: terminal.length ? succeeded / terminal.length : null,
       processing: jobRows.filter((job) => job.status === "submitted" || job.status === "processing").length,
@@ -358,13 +454,21 @@ export async function getAdminVideoDashboard() {
     })),
     models: modelRows,
     variants: ((variants ?? []) as VariantRow[]).map((variant) => {
-      const cost = costRows
-        .filter((row) => row.model_id === variant.model_id && row.video_unit === variant.sale_unit)
-        .sort((a, b) => String(b.effective_from).localeCompare(String(a.effective_from)))[0];
+      const points = num(variant.sale_points_per_unit);
+      const quote = quoteVariant({ ...variant, sale_points_per_unit: points }, context);
       return {
         ...variant,
-        sale_points_per_unit: num(variant.sale_points_per_unit),
-        ...videoMargin(num(variant.sale_points_per_unit), cost?.video_rmb_per_unit ?? null, variant.sale_unit, cost?.video_unit ?? null),
+        sale_points_per_unit: points,
+        upstream_cost_rmb: quote.blocks.includes("upstream_cost_missing") ? null : latestCost(context.costs, variant.model_id, variant.sale_unit)?.video_rmb_per_unit ?? null,
+        max_active_points_per_rmb: quote.max_active_points_per_rmb,
+        floor_revenue_rmb: quote.floor_revenue_rmb,
+        floor_gross_profit_rmb: quote.floor_gross_profit_rmb,
+        floor_gross_margin: quote.floor_gross_margin,
+        target_gross_margin: quote.target_gross_margin,
+        min_safe_sale_points: quote.min_safe_sale_points,
+        suggested_sale_points: quote.suggested_sale_points,
+        allow_enable: quote.allow_enable,
+        blocks: quote.blocks,
       };
     }),
   };
@@ -433,10 +537,53 @@ export async function updateAdminVideoVariant(id: string, body: Record<string, u
     }
     patch.sale_unit = body.sale_unit;
   }
+  const { data: existing, error: readError } = await supabase().from("video_model_variants").select("*").eq("id", id).maybeSingle();
+  if (readError || !existing) throw new ApiError({ status: 404, message: "Video specification was not found.", code: "variant_not_found" });
+  const nextEnabled = patch.enabled !== undefined ? patch.enabled === true : Boolean(existing.enabled);
+  const nextPoints = patch.sale_points_per_unit !== undefined ? Number(patch.sale_points_per_unit) : num(existing.sale_points_per_unit);
+  const nextUnit = patch.sale_unit !== undefined ? String(patch.sale_unit) : String(existing.sale_unit);
+  if (nextEnabled) {
+    const context = await loadProfitContext();
+    const quote = quoteVariant({
+      model_id: String(existing.model_id),
+      provider: String(existing.provider ?? "grsai"),
+      sale_unit: nextUnit,
+      sale_points_per_unit: nextPoints,
+    }, context);
+    if (!quote.allow_enable) {
+      throw new ApiError({
+        status: 400,
+        message: "This video specification is below the profit gate.",
+        code: quote.blocks[0] ?? "margin_below_floor",
+      });
+    }
+  }
   const { data, error } = await supabase().from("video_model_variants").update(patch).eq("id", id).select("*").maybeSingle();
-  if (error || !data) throw new ApiError({ status: 404, message: "Video specification was not found.", code: "variant_not_found" });
+  if (error || !data) {
+    const code = error?.message && ["negative_margin", "margin_below_floor", "upstream_cost_missing", "recharge_plan_missing", "sale_price_missing", "sale_unit_missing"].includes(error.message)
+      ? error.message
+      : "variant_not_found";
+    throw new ApiError({ status: 400, message: "Video specification was not updated.", code });
+  }
   await audit(ctx, "video_variant_update", id, body, { id });
   return data;
+}
+
+export async function updateAdminVideoProfitPolicy(body: Record<string, unknown>, ctx: AuditContext) {
+  let target: number;
+  try {
+    target = assertTargetGrossMargin(Number(body.target_gross_margin));
+  } catch {
+    throw new ApiError({ status: 400, message: "Target gross margin must be between 0 and 0.80.", code: "invalid_target_gross_margin" });
+  }
+  const { error } = await supabase().from("video_profit_policy").upsert({
+    id: "default",
+    target_gross_margin: target,
+    updated_at: new Date().toISOString(),
+  });
+  if (error) throw new ApiError({ status: 500, message: "Profit policy was not saved.", code: "profit_policy_write_failed" });
+  await audit(ctx, "video_profit_policy_update", "default", { target_gross_margin: target }, { target_gross_margin: target });
+  return { target_gross_margin: target };
 }
 
 export async function adminResolveVideoJob(id: string, action: "refund" | "settle", body: Record<string, unknown>, ctx: AuditContext) {

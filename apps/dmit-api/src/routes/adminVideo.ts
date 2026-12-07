@@ -6,6 +6,7 @@ import {
   createAdminVideoVariant,
   getAdminVideoDashboard,
   runVideoReconcileCycle,
+  updateAdminVideoProfitPolicy,
   updateAdminVideoVariant,
 } from "../video/videoDb.js";
 
@@ -42,6 +43,11 @@ export async function handleAdminVideoJobResolve(c: Context) {
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const action = c.req.param("action") === "settle" ? "settle" : "refund";
   return c.json({ data: await adminResolveVideoJob(id, action, body, contextOf(c)) });
+}
+
+export async function handleAdminVideoProfitPolicy(c: Context) {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  return c.json({ data: await updateAdminVideoProfitPolicy(body, contextOf(c)) });
 }
 
 export async function handleAdminVideoReconcile(c: Context) {
