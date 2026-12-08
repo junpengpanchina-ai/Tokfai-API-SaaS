@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { Fragment, useState, type FormEvent, type ReactNode } from "react";
 
 import { AdminDebugCard } from "@/components/admin/admin-debug-card";
@@ -265,6 +266,11 @@ export function AdminPricingPanel({
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
           {t("admin.pricing.subtitle")}
+        </p>
+        <p className="mt-3 text-sm">
+          <Link href="/admin/margin" className="underline">
+            {t("admin.nav.margin")}
+          </Link>
         </p>
       </div>
 
