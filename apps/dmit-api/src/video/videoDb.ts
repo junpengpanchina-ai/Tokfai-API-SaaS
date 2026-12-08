@@ -11,7 +11,9 @@ import {
   evaluateVideoProfit,
   parseVideoTestUserIds,
   profitMathAllows,
+  selectVideoCost,
   type RechargePlanRateInput,
+  type VideoCostRow,
   type VideoProfitQuote,
 } from "./videoProfit.js";
 import { createVideoGrsaiClient, hashPrompt, videoGenerationEnabled, videoUpstreamConfigured, type VideoGenerateRequest } from "./videoGrsaiAdapter.js";
@@ -119,7 +121,6 @@ export function publicVideoJob(job: VideoJob, variantKey: string) {
 }
 
 type PlanRow = RechargePlanRateInput;
-type CostRow = { model_id: string; video_unit: string | null; video_rmb_per_unit: number | null; effective_from: string | null };
 
 function protocolConfirmed(modelId: string, provider: string | null): boolean {
   return modelId === "minimax-h3" && provider === "grsai";
@@ -130,27 +131,21 @@ async function loadProfitContext() {
     supabase().from("recharge_plans").select("amount_cents, credits, currency, enabled, visible, archived_at"),
     supabase().from("video_profit_policy").select("target_gross_margin").eq("id", "default").maybeSingle(),
     supabase().from("video_rollout_gate").select("last_smoke_passed_at, billing_consistency_clear").eq("id", "default").maybeSingle(),
-    supabase().from("model_cost_versions").select("model_id, video_unit, video_rmb_per_unit, effective_from").eq("cost_kind", "video"),
+    supabase().from("model_cost_versions").select("model_id, video_variant_key, video_unit, video_rmb_per_unit, effective_from").eq("cost_kind", "video"),
   ]);
   const configured = Number(policy?.target_gross_margin ?? process.env.TOKFAI_VIDEO_TARGET_GROSS_MARGIN ?? DEFAULT_VIDEO_TARGET_GROSS_MARGIN);
   const target = configured > 0 && configured < 0.8 ? configured : DEFAULT_VIDEO_TARGET_GROSS_MARGIN;
   return {
     plans: (plans ?? []) as PlanRow[],
-    costs: (costs ?? []) as CostRow[],
+    costs: (costs ?? []) as VideoCostRow[],
     target,
     smokePassed: Boolean(rollout?.last_smoke_passed_at),
     billingClear: Boolean(rollout?.billing_consistency_clear),
   };
 }
 
-function latestCost(costs: CostRow[], modelId: string, saleUnit: string | null): CostRow | undefined {
-  return costs
-    .filter((row) => row.model_id === modelId && row.video_unit === saleUnit)
-    .sort((a, b) => String(b.effective_from).localeCompare(String(a.effective_from)))[0];
-}
-
-function quoteVariant(variant: { model_id: string; provider: string | null; sale_unit: string | null; sale_points_per_unit: number | null }, context: Awaited<ReturnType<typeof loadProfitContext>>): VideoProfitQuote {
-  const cost = latestCost(context.costs, variant.model_id, variant.sale_unit);
+function quoteVariant(variant: { model_id: string; variant_key: string; provider: string | null; sale_unit: string | null; sale_points_per_unit: number | null }, context: Awaited<ReturnType<typeof loadProfitContext>>): VideoProfitQuote {
+  const cost = selectVideoCost(context.costs, variant.model_id, variant.variant_key, variant.sale_unit);
   return evaluateVideoProfit({
     salePoints: variant.sale_points_per_unit,
     saleUnit: variant.sale_unit,
@@ -262,18 +257,42 @@ export async function createCustomerVideo(input: {
   const jobId = payload.id ?? command.requestId;
   if (payload.replayed) return readOwned(input.userId, jobId, variant.variant_key);
   const upstreamInput: VideoGenerateRequest = command;
+  let submitted: Awaited<ReturnType<ReturnType<typeof client>["submit"]>>;
   try {
-    const submitted = await client().submit(upstreamInput, jobId);
-    await supabase()
-      .from("video_generation_jobs")
-      .update({ status: "submitted", upstream_job_id: submitted.upstreamJobId, provider_status: submitted.providerStatus, submitted_at: new Date().toISOString() })
-      .eq("id", jobId);
+    submitted = await client().submit(upstreamInput, jobId);
   } catch (error) {
     const definite = Boolean(error && typeof error === "object" && (error as { definite?: boolean }).definite);
     if (!definite) {
       await supabase().from("video_generation_jobs").update({ status: "manual_review", error_code: "upstream_submit_unknown" }).eq("id", jobId);
     } else {
       await supabase().rpc("refund_video_credits", { p_job_id: jobId, p_status: "failed", p_error_code: "video_submit_failed" });
+    }
+    return readOwned(input.userId, jobId, variant.variant_key);
+  }
+  let persisted = false;
+  for (let attempt = 0; attempt < 3 && !persisted; attempt += 1) {
+    const recorded = await supabase().rpc("record_video_submission", {
+      p_job_id: jobId,
+      p_upstream_job_id: submitted.upstreamJobId,
+      p_provider_status: submitted.providerStatus,
+    });
+    persisted = !recorded.error;
+  }
+  if (!persisted) {
+    const parked = await supabase()
+      .from("video_generation_jobs")
+      .update({
+        status: "manual_review",
+        upstream_job_id: submitted.upstreamJobId,
+        provider_status: submitted.providerStatus,
+        submitted_at: new Date().toISOString(),
+        error_code: "submission_persist_failed",
+      })
+      .eq("id", jobId)
+      .in("status", ["reserved", "manual_review"])
+      .is("settled_at", null);
+    if (parked.error) {
+      throw new ApiError({ status: 503, message: "Video was accepted upstream but needs manual recovery.", code: "submission_persist_failed" });
     }
   }
   return readOwned(input.userId, jobId, variant.variant_key);
@@ -313,24 +332,30 @@ async function persistPolledJobs(jobs: VideoJob[]) {
 
 async function persistJobDecision(job: VideoJob, ledger: VideoLedgerEntry[]) {
   if (job.status === "succeeded" && job.result_url) {
-    await supabase().rpc("settle_video_credits", {
+    const settled = await supabase().rpc("settle_video_credits", {
       p_job_id: job.id,
       p_charged: job.charged_points,
       p_result_url: job.result_url,
       p_result_expires_at: job.result_expires_at ?? new Date(Date.now() + VIDEO_RESULT_TTL_MS).toISOString(),
     });
+    if (settled.error) throw new Error("video_settle_persist_failed");
     return;
   }
   if ((job.status === "failed" || job.status === "blocked" || job.status === "timed_out") && ledger.some((row) => row.type === "refund")) {
-    await supabase().rpc("refund_video_credits", { p_job_id: job.id, p_status: job.status, p_error_code: job.error_code ?? "video_failed" });
+    const refunded = await supabase().rpc("refund_video_credits", { p_job_id: job.id, p_status: job.status, p_error_code: job.error_code ?? "video_failed" });
+    if (refunded.error) throw new Error("video_refund_persist_failed");
     return;
   }
-  await supabase().from("video_generation_jobs").update({
+  const persisted = await supabase().from("video_generation_jobs").update({
     status: job.status,
     progress: job.progress,
     provider_status: job.provider_status,
     error_code: job.error_code,
-  }).eq("id", job.id);
+  })
+    .eq("id", job.id)
+    .in("status", ["submitted", "processing"])
+    .is("settled_at", null);
+  if (persisted.error) throw new Error("video_progress_persist_failed");
 }
 
 export async function runVideoReconcileCycle(limit = 20) {
@@ -355,9 +380,9 @@ export async function listPublicVideoModels() {
   if (!videoGenerationEnabled() || !videoUpstreamConfigured()) return [];
   const { data: models, error } = await supabase().from("models").select("id, display_name, enabled, visible, model_type, provider").eq("model_type", "video");
   if (error || !models) return [];
-  const { data: variants } = await supabase().from("video_model_variants").select("model_id, provider, enabled, sale_unit, sale_points_per_unit");
+  const { data: variants } = await supabase().from("video_model_variants").select("model_id, variant_key, provider, enabled, sale_unit, sale_points_per_unit");
   const context = await loadProfitContext();
-  const rows = (variants ?? []) as Array<{ model_id: string; provider: string | null; enabled: boolean; sale_unit: string | null; sale_points_per_unit: number | null }>;
+  const rows = (variants ?? []) as Array<{ model_id: string; variant_key: string; provider: string | null; enabled: boolean; sale_unit: string | null; sale_points_per_unit: number | null }>;
   return (models as Array<{ id: string; display_name: string | null; enabled: boolean; visible: boolean; model_type: string | null; provider: string | null }>)
     .filter((model) => rows.some((variant) => {
       if (variant.model_id !== model.id) return false;
@@ -460,7 +485,7 @@ export async function getAdminVideoDashboard() {
       return {
         ...variant,
         sale_points_per_unit: points,
-        upstream_cost_rmb: quote.blocks.includes("upstream_cost_missing") ? null : latestCost(context.costs, variant.model_id, variant.sale_unit)?.video_rmb_per_unit ?? null,
+        upstream_cost_rmb: quote.blocks.includes("upstream_cost_missing") ? null : selectVideoCost(context.costs, variant.model_id, variant.variant_key, variant.sale_unit)?.video_rmb_per_unit ?? null,
         max_active_points_per_rmb: quote.max_active_points_per_rmb,
         floor_revenue_rmb: quote.floor_revenue_rmb,
         floor_gross_profit_rmb: quote.floor_gross_profit_rmb,
@@ -547,6 +572,7 @@ export async function updateAdminVideoVariant(id: string, body: Record<string, u
     const context = await loadProfitContext();
     const quote = quoteVariant({
       model_id: String(existing.model_id),
+      variant_key: String(existing.variant_key),
       provider: String(existing.provider ?? "grsai"),
       sale_unit: nextUnit,
       sale_points_per_unit: nextPoints,

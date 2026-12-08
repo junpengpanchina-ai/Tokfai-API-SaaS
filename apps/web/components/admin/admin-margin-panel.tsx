@@ -67,6 +67,7 @@ const COPY = {
     cached: "Cached CNY / 1M tokens",
     perImage: "CNY / image",
     perVideo: "Video amount (CNY)",
+    videoVariant: "Video variant key",
     videoUnit: "Video unit",
     perSecond: "Per second",
     perRequest: "Per request",
@@ -129,6 +130,7 @@ const COPY = {
     cached: "缓存 人民币/100万 tokens",
     perImage: "人民币/次",
     perVideo: "视频金额（人民币）",
+    videoVariant: "视频规格键（如 480p）",
     videoUnit: "视频计费单位",
     perSecond: "按秒",
     perRequest: "按次",
@@ -249,6 +251,7 @@ export function AdminMarginPanel({
     } else if (kind === "image") {
       body.image_rmb_per_generation = parseRequired(String(form.get("image_rmb") ?? ""));
     } else {
+      body.video_variant_key = String(form.get("video_variant_key") ?? "").trim();
       body.video_unit = String(form.get("video_unit") ?? "");
       body.video_rmb_per_unit = parseRequired(String(form.get("video_rmb") ?? ""));
     }
@@ -392,6 +395,7 @@ export function AdminMarginPanel({
             {costKind === "image" ? <Field name="image_rmb" label={copy.perImage} /> : null}
             {costKind === "video" ? (
               <>
+                <Field name="video_variant_key" label={copy.videoVariant} type="text" />
                 <label className="flex flex-col gap-1 text-sm">
                   {copy.videoUnit}
                   <select name="video_unit" className="h-10 rounded-md border bg-background px-3" required>

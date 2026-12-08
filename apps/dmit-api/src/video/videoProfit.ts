@@ -22,6 +22,33 @@ export type RechargePlanRateInput = {
   archived_at?: string | null;
 };
 
+export type VideoCostRow = {
+  model_id: string;
+  video_variant_key: string | null;
+  video_unit: string | null;
+  video_rmb_per_unit: number | null;
+  effective_from: string | null;
+};
+
+export function selectVideoCost(
+  costs: VideoCostRow[],
+  modelId: string,
+  variantKey: string,
+  saleUnit: string | null,
+  asOf = new Date()
+): VideoCostRow | undefined {
+  return costs
+    .filter((row) => {
+      const effective = Date.parse(String(row.effective_from ?? ""));
+      return row.model_id === modelId &&
+        row.video_variant_key === variantKey &&
+        row.video_unit === saleUnit &&
+        Number.isFinite(effective) &&
+        effective <= asOf.getTime();
+    })
+    .sort((a, b) => Date.parse(String(b.effective_from)) - Date.parse(String(a.effective_from)))[0];
+}
+
 export type VideoProfitInput = {
   salePoints: number | null;
   saleUnit: string | null;

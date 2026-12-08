@@ -31,6 +31,7 @@ alter table public.model_cost_versions add column if not exists input_rmb_per_mi
 alter table public.model_cost_versions add column if not exists output_rmb_per_million numeric(16, 6);
 alter table public.model_cost_versions add column if not exists cached_rmb_per_million numeric(16, 6);
 alter table public.model_cost_versions add column if not exists image_rmb_per_generation numeric(16, 6);
+alter table public.model_cost_versions add column if not exists video_variant_key text;
 alter table public.model_cost_versions add column if not exists video_unit text;
 alter table public.model_cost_versions add column if not exists video_rmb_per_unit numeric(16, 6);
 alter table public.model_cost_versions add column if not exists effective_from timestamptz;
@@ -135,6 +136,7 @@ begin
         (
           cost_kind = 'chat'
           and image_rmb_per_generation is null
+          and video_variant_key is null
           and video_unit is null
           and video_rmb_per_unit is null
           and (
@@ -149,11 +151,14 @@ begin
           and input_rmb_per_million is null
           and output_rmb_per_million is null
           and cached_rmb_per_million is null
+          and video_variant_key is null
           and video_unit is null
           and video_rmb_per_unit is null
         )
         or (
           cost_kind = 'video'
+          and video_variant_key is not null
+          and video_variant_key ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$'
           and video_unit is not null
           and video_rmb_per_unit is not null
           and input_rmb_per_million is null
@@ -189,6 +194,10 @@ create unique index if not exists model_cost_versions_idempotency_idx
 
 create index if not exists model_cost_versions_effective_idx
   on public.model_cost_versions (model_id, effective_from desc);
+
+create index if not exists model_cost_versions_video_variant_effective_idx
+  on public.model_cost_versions (model_id, video_variant_key, effective_from desc)
+  where cost_kind = 'video';
 
 comment on table public.upstream_purchase_batches is
   'Admin-entered GRSAI purchase batches. Unit economics only; not customer revenue.';

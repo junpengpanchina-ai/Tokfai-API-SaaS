@@ -45,6 +45,8 @@ export type CostDraft = {
   output_rmb_per_million: number | null;
   cached_rmb_per_million: number | null;
   image_rmb_per_generation: number | null;
+  /** Required for video costs so variants never share one upstream price. */
+  video_variant_key: string | null;
   video_unit: VideoUnit | null;
   video_rmb_per_unit: number | null;
   effective_from: string;
@@ -70,6 +72,7 @@ export type RetailRow = {
   /** Set only when model_pricing has an explicit video sale price and unit. */
   video_sale_rmb?: number | null;
   video_sale_unit?: VideoUnit | null;
+  video_variant_key?: string | null;
 };
 
 export type MarginComponent = {
@@ -240,10 +243,12 @@ export function quoteFamily(modelType: string | null | undefined): QuoteFamily {
 export function selectEffectiveCost(
   versions: CostVersion[],
   modelId: string,
-  asOf: Date
+  asOf: Date,
+  videoVariantKey: string | null = null
 ): CostVersion | null {
   const eligible = versions.filter((row) => {
     if (row.model_id !== modelId) return false;
+    if (row.cost_kind === "video" && row.video_variant_key !== videoVariantKey) return false;
     const from = Date.parse(row.effective_from);
     return Number.isFinite(from) && from <= asOf.getTime();
   });
@@ -404,7 +409,7 @@ export function buildMarginDashboard(
   asOf: Date
 ): MarginDashboard {
   const quotes = retail.map((row) =>
-    quoteModel(row, selectEffectiveCost(costs, row.model_id, asOf))
+    quoteModel(row, selectEffectiveCost(costs, row.model_id, asOf, row.video_variant_key ?? null))
   );
   const ordered = [...purchases].sort(
     (a, b) => Date.parse(b.purchased_at) - Date.parse(a.purchased_at)
@@ -535,6 +540,8 @@ export function validateCost(
   if (!imageRmb.ok) return imageRmb;
   if (!videoRmb.ok) return videoRmb;
   const videoUnit = input.video_unit == null || input.video_unit === "" ? null : input.video_unit;
+  const videoVariant =
+    typeof input.video_variant_key === "string" ? input.video_variant_key.trim() : "";
   if (videoUnit != null && (typeof videoUnit !== "string" || !VIDEO_UNITS.has(videoUnit as VideoUnit))) {
     return { ok: false, error: "invalid_video_unit" };
   }
@@ -552,6 +559,7 @@ export function validateCost(
         output_rmb_per_million: outputRmb.value,
         cached_rmb_per_million: cachedRmb.value,
         image_rmb_per_generation: null,
+        video_variant_key: null,
         video_unit: null,
         video_rmb_per_unit: null,
         effective_from: effective.value,
@@ -570,6 +578,7 @@ export function validateCost(
         output_rmb_per_million: null,
         cached_rmb_per_million: null,
         image_rmb_per_generation: imageRmb.value,
+        video_variant_key: null,
         video_unit: null,
         video_rmb_per_unit: null,
         effective_from: effective.value,
@@ -577,7 +586,11 @@ export function validateCost(
       },
     };
   }
-  if (videoUnit == null || videoRmb.value == null) {
+  if (
+    videoUnit == null ||
+    videoRmb.value == null ||
+    !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(videoVariant)
+  ) {
     return { ok: false, error: "missing_video_cost" };
   }
   return {
@@ -589,6 +602,7 @@ export function validateCost(
       output_rmb_per_million: null,
       cached_rmb_per_million: null,
       image_rmb_per_generation: null,
+      video_variant_key: videoVariant,
       video_unit: videoUnit as VideoUnit,
       video_rmb_per_unit: videoRmb.value,
       effective_from: effective.value,
@@ -645,6 +659,7 @@ export function costAuditEvent(row: CostVersion): MarginAuditEvent {
       output_rmb_per_million: row.output_rmb_per_million,
       cached_rmb_per_million: row.cached_rmb_per_million,
       image_rmb_per_generation: row.image_rmb_per_generation,
+      video_variant_key: row.video_variant_key,
       video_unit: row.video_unit,
       video_rmb_per_unit: row.video_rmb_per_unit,
     },

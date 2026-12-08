@@ -13,6 +13,7 @@ import {
   maxActivePointsPerRmb,
   minSafeSalePoints,
   profitMathAllows,
+  selectVideoCost,
   suggestedSalePoints,
   type RechargePlanRateInput,
 } from "../apps/dmit-api/src/video/videoProfit.ts";
@@ -271,6 +272,12 @@ async function main() {
     .map((plan) => (plan.credits * 100) / plan.amount_cents);
   assert.equal(rate, Math.max(...activeRates));
   assert.equal(DEFAULT_VIDEO_TARGET_GROSS_MARGIN, 0.3);
+  const selected480 = selectVideoCost([
+    { model_id: "minimax-h3", video_variant_key: "480p", video_unit: "per_second", video_rmb_per_unit: 0.05, effective_from: "2026-12-01T00:00:00.000Z" },
+    { model_id: "minimax-h3", video_variant_key: "1080p", video_unit: "per_second", video_rmb_per_unit: 0.15, effective_from: "2026-12-01T00:00:00.000Z" },
+    { model_id: "minimax-h3", video_variant_key: "480p", video_unit: "per_second", video_rmb_per_unit: 0.01, effective_from: "2027-01-01T00:00:00.000Z" },
+  ], "minimax-h3", "480p", "per_second", now);
+  assert.equal(selected480?.video_rmb_per_unit, 0.05);
   const floor480 = minSafeSalePoints(0.05, DEFAULT_VIDEO_TARGET_GROSS_MARGIN, rate!);
   const floor768 = minSafeSalePoints(0.07, DEFAULT_VIDEO_TARGET_GROSS_MARGIN, rate!);
   const floor1080 = minSafeSalePoints(0.15, DEFAULT_VIDEO_TARGET_GROSS_MARGIN, rate!);
@@ -357,7 +364,7 @@ async function main() {
   assert.equal(batch.updated, 1);
 
   const sql = readFileSync(new URL("../supabase/migrations/0045_video_generation_billing.sql", import.meta.url), "utf8");
-  for (const name of ["reserve_video_credits", "settle_video_credits", "refund_video_credits", "video_model_variants", "video_generation_jobs"]) {
+  for (const name of ["reserve_video_credits", "record_video_submission", "settle_video_credits", "refund_video_credits", "video_model_variants", "video_generation_jobs"]) {
     assert.ok(sql.includes(name), name);
   }
   assert.ok(sql.includes("insufficient_credits"));
@@ -371,14 +378,20 @@ async function main() {
   assert.ok(sql.includes("p_points is null or p_points <= 0"));
   assert.ok(sql.includes("p_charged is null or p_charged <= 0"));
   assert.ok(sql.includes("video_variant_profit_block"));
+  assert.ok(sql.includes("video_variant_key = p_variant_key"));
+  assert.ok(sql.includes("effective_from <= now()"));
   assert.ok(sql.includes("values ('default', 0.30)"));
   assert.ok(sql.includes("v_target := 0.30"));
   const dbSource = readFileSync(new URL("../apps/dmit-api/src/video/videoDb.ts", import.meta.url), "utf8");
   assert.ok(dbSource.includes("evaluateVideoProfit"));
   assert.ok(dbSource.includes("profitMathAllows"));
   assert.ok(dbSource.includes("DEFAULT_VIDEO_TARGET_GROSS_MARGIN"));
+  assert.ok(dbSource.includes('.in("status", ["submitted", "processing"])'));
+  assert.ok(dbSource.includes('.is("settled_at", null)'));
+  assert.ok(dbSource.includes('rpc("record_video_submission"'));
   assert.ok(sql.includes("enabled = false"));
   const profitSource = readFileSync(new URL("../apps/dmit-api/src/video/videoProfit.ts", import.meta.url), "utf8");
+  assert.ok(profitSource.includes('row.video_variant_key === variantKey'));
   assert.equal(profitSource.includes("12000"), false);
   assert.equal(profitSource.includes("20000"), false);
   assert.equal(profitSource.includes("10_000"), false);

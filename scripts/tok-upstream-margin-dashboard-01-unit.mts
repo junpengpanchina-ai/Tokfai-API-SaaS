@@ -124,6 +124,7 @@ const chatCost: CostVersion = {
   output_rmb_per_million: 2,
   cached_rmb_per_million: 0.02,
   image_rmb_per_generation: null,
+  video_variant_key: null,
   video_unit: null,
   video_rmb_per_unit: null,
   effective_from: "2026-01-01T00:00:00.000Z",
@@ -207,6 +208,7 @@ const videoQuote = quoteModel(
     input_rmb_per_million: null,
     output_rmb_per_million: null,
     cached_rmb_per_million: null,
+    video_variant_key: "480p",
     video_unit: "per_second",
     video_rmb_per_unit: 0.03,
   }
@@ -237,6 +239,7 @@ const videoMatched = quoteModel(
     input_rmb_per_million: null,
     output_rmb_per_million: null,
     cached_rmb_per_million: null,
+    video_variant_key: "480p",
     video_unit: "per_second",
     video_rmb_per_unit: 0.05,
   }
@@ -264,6 +267,7 @@ const videoMixed = quoteModel(
     input_rmb_per_million: null,
     output_rmb_per_million: null,
     cached_rmb_per_million: null,
+    video_variant_key: "480p",
     video_unit: "per_second",
     video_rmb_per_unit: 0.05,
   }
@@ -334,6 +338,14 @@ const future = selectEffectiveCost(
   new Date("2026-07-01T00:00:00.000Z")
 );
 assert.equal(future?.id, "new");
+
+const scopedVideoCosts: CostVersion[] = [
+  { ...chatCost, id: "480-current", model_id: "video-test", cost_kind: "video", input_rmb_per_million: null, output_rmb_per_million: null, cached_rmb_per_million: null, video_variant_key: "480p", video_unit: "per_second", video_rmb_per_unit: 0.05, effective_from: "2026-06-01T00:00:00.000Z" },
+  { ...chatCost, id: "1080-current", model_id: "video-test", cost_kind: "video", input_rmb_per_million: null, output_rmb_per_million: null, cached_rmb_per_million: null, video_variant_key: "1080p", video_unit: "per_second", video_rmb_per_unit: 0.15, effective_from: "2026-06-01T00:00:00.000Z" },
+  { ...chatCost, id: "480-future", model_id: "video-test", cost_kind: "video", input_rmb_per_million: null, output_rmb_per_million: null, cached_rmb_per_million: null, video_variant_key: "480p", video_unit: "per_second", video_rmb_per_unit: 0.01, effective_from: "2027-01-01T00:00:00.000Z" },
+];
+assert.equal(selectEffectiveCost(scopedVideoCosts, "video-test", new Date("2026-07-01T00:00:00.000Z"), "480p")?.id, "480-current");
+assert.equal(selectEffectiveCost(scopedVideoCosts, "video-test", new Date("2026-07-01T00:00:00.000Z"), "1080p")?.id, "1080-current");
 
 const store = memory();
 const first = await savePurchase({
@@ -510,5 +522,7 @@ const migration = readFileSync("supabase/migrations/0044_upstream_margin_dashboa
 assert.equal(migration.includes("0043_chat_cached_rmb_per_million"), false);
 assert.equal(migration.includes("upstream_purchase_batches"), true);
 assert.equal(migration.includes("model_cost_versions"), true);
+assert.equal(migration.includes("video_variant_key"), true);
+assert.equal(migration.includes("model_cost_versions_video_variant_effective_idx"), true);
 
 console.log("TOK_UPSTREAM_MARGIN_DASHBOARD_01_UNIT_PASS");

@@ -259,6 +259,45 @@ begin
 end;
 $$;
 
+create or replace function public.record_video_submission(
+  p_job_id uuid,
+  p_upstream_job_id text,
+  p_provider_status text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  v_job public.video_generation_jobs%rowtype;
+begin
+  if p_job_id is null or p_upstream_job_id is null or length(trim(p_upstream_job_id)) = 0 then
+    raise exception 'invalid_submission_identity' using errcode = '22023';
+  end if;
+  select * into v_job from public.video_generation_jobs where id = p_job_id for update;
+  if not found then
+    raise exception 'job_not_found' using errcode = 'P0002';
+  end if;
+  if v_job.upstream_job_id is not null then
+    if v_job.upstream_job_id is distinct from p_upstream_job_id then
+      raise exception 'upstream_job_conflict' using errcode = '23505';
+    end if;
+    return jsonb_build_object('replayed', true, 'id', v_job.id, 'status', v_job.status);
+  end if;
+  if v_job.status in ('succeeded', 'failed', 'blocked', 'timed_out', 'refunded') or v_job.settled_at is not null then
+    return jsonb_build_object('replayed', true, 'id', v_job.id, 'status', v_job.status);
+  end if;
+  update public.video_generation_jobs
+  set status = 'submitted',
+      upstream_job_id = p_upstream_job_id,
+      provider_status = p_provider_status,
+      submitted_at = coalesce(submitted_at, now()),
+      error_code = null
+  where id = p_job_id;
+  return jsonb_build_object('replayed', false, 'id', v_job.id, 'status', 'submitted');
+end;
+$$;
+
 create or replace function public.refund_video_credits(
   p_job_id uuid,
   p_status text,
@@ -316,9 +355,11 @@ end;
 $$;
 
 revoke all on function public.reserve_video_credits(uuid, uuid, text, uuid, text, int, numeric, text, uuid) from public, anon, authenticated;
+revoke all on function public.record_video_submission(uuid, text, text) from public, anon, authenticated;
 revoke all on function public.settle_video_credits(uuid, numeric, text, timestamptz) from public, anon, authenticated;
 revoke all on function public.refund_video_credits(uuid, text, text) from public, anon, authenticated;
 grant execute on function public.reserve_video_credits(uuid, uuid, text, uuid, text, int, numeric, text, uuid) to service_role;
+grant execute on function public.record_video_submission(uuid, text, text) to service_role;
 grant execute on function public.settle_video_credits(uuid, numeric, text, timestamptz) to service_role;
 grant execute on function public.refund_video_credits(uuid, text, text) to service_role;
 
@@ -362,6 +403,7 @@ grant all on table public.video_rollout_gate to service_role;
 
 create or replace function public.video_variant_profit_block(
   p_model_id text,
+  p_variant_key text,
   p_sale_unit text,
   p_sale_points numeric
 ) returns text
@@ -398,8 +440,10 @@ begin
   from public.model_cost_versions
   where model_id = p_model_id
     and cost_kind = 'video'
+    and video_variant_key = p_variant_key
     and video_unit = p_sale_unit
     and video_rmb_per_unit > 0
+    and effective_from <= now()
   order by effective_from desc nulls last
   limit 1;
   if v_cost is null then
@@ -422,8 +466,8 @@ begin
 end;
 $$;
 
-revoke all on function public.video_variant_profit_block(text, text, numeric) from public, anon, authenticated;
-grant execute on function public.video_variant_profit_block(text, text, numeric) to service_role;
+revoke all on function public.video_variant_profit_block(text, text, text, numeric) from public, anon, authenticated;
+grant execute on function public.video_variant_profit_block(text, text, text, numeric) to service_role;
 
 create or replace function public.video_variant_enforce_profit()
 returns trigger
@@ -435,7 +479,7 @@ declare
   v_block text;
 begin
   if new.enabled is true then
-    v_block := public.video_variant_profit_block(new.model_id, new.sale_unit, new.sale_points_per_unit);
+    v_block := public.video_variant_profit_block(new.model_id, new.variant_key, new.sale_unit, new.sale_points_per_unit);
     if v_block is not null then
       raise exception '%', v_block using errcode = '22023';
     end if;
