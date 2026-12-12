@@ -17,6 +17,7 @@ import { ApiError } from "../errors.js";
 import { recordAdminAuditLog } from "../lib/adminAuditLog.js";
 import type { AdminUserContext } from "../middleware/requireAdminV1.js";
 import { supabase } from "../supabase.js";
+import { admissionPublishBlock } from "../verification/verificationStore.js";
 
 const MODEL_PATCH_FIELDS = [
   "enabled",
@@ -1411,6 +1412,20 @@ export async function updateAdminModel(
       error: publishBlock,
     });
     return { ok: false, status: 400, error: publishBlock };
+  }
+  if (nextEnabled && nextVisible) {
+    const admissionBlock = await admissionPublishBlock(id);
+    if (admissionBlock) {
+      await auditAdminModelWrite(ctx, {
+        action,
+        resourceId: id,
+        requestPayload: body,
+        status: "failed",
+        modelId: id,
+        error: admissionBlock,
+      });
+      return { ok: false, status: 400, error: admissionBlock };
+    }
   }
 
   await applyModelPatch(id, parsed.model, parsed.pricingRaw);

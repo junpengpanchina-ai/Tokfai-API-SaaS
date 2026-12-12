@@ -49,6 +49,10 @@ import {
   getAdminMarginDashboard,
 } from "./adminMargin.js";
 import {
+  handleAdminVerificationCampaign,
+  handleAdminVerificationSample,
+} from "./verification.js";
+import {
   handleAdminVideoDashboard,
   handleAdminVideoJobResolve,
   handleAdminVideoProfitPolicy,
@@ -1030,6 +1034,8 @@ protectedAdminRoutes.patch("/video/variants/:id", (c) => handleAdminVideoVariant
 protectedAdminRoutes.post("/video/jobs/:id/:action", (c) => handleAdminVideoJobResolve(c));
 protectedAdminRoutes.post("/video/reconcile", (c) => handleAdminVideoReconcile(c));
 protectedAdminRoutes.post("/video/profit-policy", (c) => handleAdminVideoProfitPolicy(c));
+protectedAdminRoutes.get("/verification/models/:modelId", (c) => handleAdminVerificationCampaign(c));
+protectedAdminRoutes.post("/verification/models/:modelId/samples", (c) => handleAdminVerificationSample(c));
 
 protectedAdminRoutes.get("/margin", async (c) => {
   try {

@@ -21,6 +21,7 @@ import { geminiRoutes } from "./routes/gemini.js";
 import { batchRoutes } from "./routes/batch.js";
 import { imageRoutes } from "./routes/images.js";
 import { videoRoutes } from "./routes/videos.js";
+import { verificationRoutes } from "./routes/verification.js";
 import { startVideoReconciler } from "./video/videoDb.js";
 import { visionRoutes } from "./routes/vision.js";
 import { audioRoutes } from "./routes/audio.js";
@@ -55,6 +56,7 @@ export function buildApp() {
   app.route("/", batchRoutes);
   app.route("/", imageRoutes);
   app.route("/", videoRoutes);
+  app.route("/", verificationRoutes);
   startVideoReconciler();
   app.route("/", visionRoutes);
   app.route("/", audioRoutes);
