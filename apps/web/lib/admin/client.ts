@@ -867,16 +867,31 @@ export type UpstreamPreviewItem = {
   id: string;
   diff: "upstream_only" | "existing" | "changed" | "local_only" | "invalid";
   reason?: string;
+  display_name?: string | null;
+  owned_by?: string | null;
+  model_type?: "chat" | "image" | "video" | "other" | null;
 };
 
+export type UpstreamPreviewCounts = Record<UpstreamPreviewItem["diff"], number>;
+
 export async function fetchUpstreamModelPreview(): Promise<{
-  counts: Record<string, number>;
+  counts: UpstreamPreviewCounts;
   items: UpstreamPreviewItem[];
 }> {
   const res = await fetchAdminApi<{
-    data: { counts: Record<string, number>; items: UpstreamPreviewItem[] };
+    data: { counts?: Partial<UpstreamPreviewCounts>; items?: UpstreamPreviewItem[] };
   }>("/admin/models/upstream-preview?provider=grsai");
-  return res.data;
+  const counts = res.data?.counts ?? {};
+  return {
+    counts: {
+      upstream_only: counts.upstream_only ?? 0,
+      existing: counts.existing ?? 0,
+      changed: counts.changed ?? 0,
+      local_only: counts.local_only ?? 0,
+      invalid: counts.invalid ?? 0,
+    },
+    items: Array.isArray(res.data?.items) ? res.data.items : [],
+  };
 }
 
 export async function fetchAdminPricing(): Promise<AdminPricingRow[]> {

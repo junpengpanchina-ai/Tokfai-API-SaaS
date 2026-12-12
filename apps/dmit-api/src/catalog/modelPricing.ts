@@ -8,6 +8,15 @@ import {
 } from "../upstream/modelAliases.js";
 import { isUnavailableImageModel } from "../upstream/imageModelAliases.js";
 import { priceFor } from "../upstream/pricing.js";
+import { ApiError } from "../errors.js";
+import {
+  imageFixedChargePoints,
+  isVideoBlockedFromSettlement,
+  quoteChatComputePoints,
+  rmbToComputePoints,
+  chatUsageRmb,
+  VIDEO_BILLING_NOT_AVAILABLE_CODE,
+} from "../lib/computePoints.js";
 import { tokfaiClientDisplayName } from "./clientModelDisplayName.js";
 import { resolveModelCapabilityFlags } from "../lib/toolCallCapability.js";
 import {
@@ -24,14 +33,19 @@ import {
   STATIC_IMAGE_MODEL_IDS,
 } from "./modelRegistry.js";
 
-export type ModelBillingType = "chat" | "image";
+export type ModelBillingType = "chat" | "image" | "video";
 
 /** Active retail pricing row from public.model_pricing (P7.10 shape). */
 export type ModelPricingConfig = {
   modelId: string;
   billingType: ModelBillingType;
+  /** RMB per 1,000,000 input tokens. Column name is historical. */
   inputCreditsPerMillionTokens: number;
+  /** RMB per 1,000,000 output tokens. Column name is historical. */
   outputCreditsPerMillionTokens: number;
+  /** RMB per 1,000,000 cached input tokens. 0 when the column is absent. */
+  cachedRmbPerMillionTokens: number;
+  /** Fixed compute points per successful image. Not RMB. */
   imageCreditsPerGeneration: number;
   markupRatio: number;
   enabled: boolean;
@@ -43,6 +57,7 @@ type ModelPricingRow = {
   billing_type: string | null;
   input_credits_per_million_tokens: number | string | null;
   output_credits_per_million_tokens: number | string | null;
+  cached_input_rmb_per_million_tokens?: number | string | null;
   image_credits_per_generation: number | string | null;
   markup_ratio: number | string | null;
   enabled: boolean | null;
@@ -85,37 +100,36 @@ function resolveMarkupRatio(row: ModelPricingRow): number {
 }
 
 function resolveBillingType(row: ModelPricingRow): ModelBillingType {
+  if (row.billing_type === "video") return "video";
   if (row.billing_type === "image") return "image";
   if (row.billing_type === "chat") return "chat";
   if (row.billing_mode === "per_image") return "image";
   return "chat";
 }
 
-/** ¥1 = 10,000 compute credits. Fractional DB values are treated as yuan. */
-const CREDITS_PER_YUAN = 10_000;
-
-function asComputeCredits(value: number): number {
-  if (value > 0 && value < 1) return value * CREDITS_PER_YUAN;
-  return value;
-}
-
-function resolveInputCreditsPerMillion(row: ModelPricingRow): number {
+/** Stored chat rates are already RMB per 1,000,000 tokens. */
+function resolveInputRmbPerMillion(row: ModelPricingRow): number {
   const fromP710 = toNumber(row.input_credits_per_million_tokens);
-  if (fromP710 > 0) return asComputeCredits(fromP710);
+  if (fromP710 > 0) return fromP710;
   const legacyPer1k = toNumber(row.input_per_1k);
   return legacyPer1k > 0 ? legacyPer1k * 1000 : 0;
 }
 
-function resolveOutputCreditsPerMillion(row: ModelPricingRow): number {
+function resolveOutputRmbPerMillion(row: ModelPricingRow): number {
   const fromP710 = toNumber(row.output_credits_per_million_tokens);
-  if (fromP710 > 0) return asComputeCredits(fromP710);
+  if (fromP710 > 0) return fromP710;
   const legacyPer1k = toNumber(row.output_per_1k);
   return legacyPer1k > 0 ? legacyPer1k * 1000 : 0;
 }
 
+function resolveCachedRmbPerMillion(row: ModelPricingRow): number {
+  return toNumber(row.cached_input_rmb_per_million_tokens);
+}
+
+/** Image column is fixed compute points. Never rescale it by 10,000. */
 function resolveImageCreditsPerGeneration(row: ModelPricingRow): number {
   const fromP710 = toNumber(row.image_credits_per_generation);
-  if (fromP710 > 0) return asComputeCredits(fromP710);
+  if (fromP710 > 0) return fromP710;
   if (resolveBillingType(row) !== "image") return 0;
   const legacyBase = toNumber(row.input_per_1k);
   if (legacyBase <= 0) return 0;
@@ -126,8 +140,9 @@ function mapPricingRow(row: ModelPricingRow): ModelPricingConfig {
   return {
     modelId: row.model_id,
     billingType: resolveBillingType(row),
-    inputCreditsPerMillionTokens: resolveInputCreditsPerMillion(row),
-    outputCreditsPerMillionTokens: resolveOutputCreditsPerMillion(row),
+    inputCreditsPerMillionTokens: resolveInputRmbPerMillion(row),
+    outputCreditsPerMillionTokens: resolveOutputRmbPerMillion(row),
+    cachedRmbPerMillionTokens: resolveCachedRmbPerMillion(row),
     imageCreditsPerGeneration: resolveImageCreditsPerGeneration(row),
     markupRatio: resolveMarkupRatio(row),
     enabled: row.enabled === true || row.billable === true,
@@ -135,17 +150,7 @@ function mapPricingRow(row: ModelPricingRow): ModelPricingConfig {
   };
 }
 
-/**
- * Load enabled model_pricing for billing.
- * Returns null when no active DB row exists — callers should fall back to defaults.
- */
-export async function getModelPricing(
-  modelId: string
-): Promise<ModelPricingConfig | null> {
-  const { data, error } = await supabase()
-    .from("model_pricing")
-    .select(
-      `
+const PRICING_COLUMNS = `
       model_id,
       billing_type,
       input_credits_per_million_tokens,
@@ -159,10 +164,53 @@ export async function getModelPricing(
       output_per_1k,
       billable,
       markup_multiplier
-    `
-    )
+    `;
+
+const PRICING_COLUMNS_WITH_CACHED = `
+      ${PRICING_COLUMNS},
+      cached_input_rmb_per_million_tokens
+    `;
+
+function missingCachedPriceColumn(message: string | undefined): boolean {
+  return /cached_input_rmb_per_million_tokens/i.test(message ?? "");
+}
+
+async function loadPricingRow(
+  modelId: string
+): Promise<{ data: ModelPricingRow | null; error: { message: string } | null }> {
+  const withCached = await supabase()
+    .from("model_pricing")
+    .select(PRICING_COLUMNS_WITH_CACHED)
     .eq("model_id", modelId)
     .maybeSingle();
+  if (!withCached.error) {
+    return {
+      data: (withCached.data as ModelPricingRow | null) ?? null,
+      error: null,
+    };
+  }
+  if (!missingCachedPriceColumn(withCached.error.message)) {
+    return { data: null, error: withCached.error };
+  }
+  const plain = await supabase()
+    .from("model_pricing")
+    .select(PRICING_COLUMNS)
+    .eq("model_id", modelId)
+    .maybeSingle();
+  return {
+    data: (plain.data as ModelPricingRow | null) ?? null,
+    error: plain.error,
+  };
+}
+
+/**
+ * Load enabled model_pricing for billing.
+ * Returns null when no active DB row exists — callers should fall back to defaults.
+ */
+export async function getModelPricing(
+  modelId: string
+): Promise<ModelPricingConfig | null> {
+  const { data, error } = await loadPricingRow(modelId);
 
   if (error) {
     log.warn("model_pricing_query_failed", {
@@ -175,9 +223,52 @@ export async function getModelPricing(
 
   if (!data) return null;
 
-  const mapped = mapPricingRow(data as ModelPricingRow);
+  const mapped = mapPricingRow(data);
   if (!mapped.enabled) return null;
   return mapped;
+}
+
+export function videoBillingNotAvailableError(modelId: string): ApiError {
+  return new ApiError({
+    status: 400,
+    message: `Video billing is not available for ${modelId}.`,
+    publicMessage: "视频计费尚未开放。",
+    code: VIDEO_BILLING_NOT_AVAILABLE_CODE,
+    type: "invalid_request_error",
+  });
+}
+
+export async function isBlockedVideoModel(modelId: string): Promise<boolean> {
+  const resolved = resolveChatModel(modelId);
+  const ids = [...new Set([modelId, resolved.canonicalId].filter(Boolean))];
+  for (const id of ids) {
+    const [modelResult, pricingResult] = await Promise.all([
+      supabase().from("models").select("model_type").eq("id", id).maybeSingle(),
+      supabase()
+        .from("model_pricing")
+        .select("billing_type")
+        .eq("model_id", id)
+        .maybeSingle(),
+    ]);
+    if (modelResult.error || pricingResult.error) {
+      log.warn("video_settlement_guard_query_failed", {
+        code: "video_settlement_guard_query_failed",
+        model: id,
+        message: modelResult.error?.message ?? pricingResult.error?.message,
+      });
+      continue;
+    }
+    const modelType =
+      modelResult.data && typeof modelResult.data.model_type === "string"
+        ? modelResult.data.model_type
+        : null;
+    const billingType =
+      pricingResult.data && typeof pricingResult.data.billing_type === "string"
+        ? pricingResult.data.billing_type
+        : null;
+    if (isVideoBlockedFromSettlement({ billingType, modelType })) return true;
+  }
+  return false;
 }
 
 export type PublicModelPricingItem = {
@@ -265,6 +356,12 @@ export async function listPublicModelPricing(): Promise<PublicModelPricingItem[]
     if (!(pricing.visible === true || pricing.billable === true)) continue;
 
     const billingType = resolveBillingType(pricing);
+    if (isVideoBlockedFromSettlement({
+      billingType,
+      modelType: row.model_type,
+    })) {
+      continue;
+    }
     if (billingType === "image" && isUnavailableImageModel(row.id)) continue;
 
     items.push({
@@ -274,11 +371,11 @@ export async function listPublicModelPricing(): Promise<PublicModelPricingItem[]
       billing_type: billingType,
       input_credits_per_million_tokens:
         billingType === "chat"
-          ? resolveInputCreditsPerMillion(pricing)
+          ? resolveInputRmbPerMillion(pricing)
           : null,
       output_credits_per_million_tokens:
         billingType === "chat"
-          ? resolveOutputCreditsPerMillion(pricing)
+          ? resolveOutputRmbPerMillion(pricing)
           : null,
       image_credits_per_generation:
         billingType === "image"
@@ -294,34 +391,61 @@ export async function listPublicModelPricing(): Promise<PublicModelPricingItem[]
 export function priceChatCreditsFromConfig(
   config: ModelPricingConfig,
   inputTokens: number,
-  outputTokens: number
+  outputTokens: number,
+  cachedTokens = 0
 ): number {
-  const markup = config.markupRatio > 0 ? config.markupRatio : 1;
-  const base =
-    (inputTokens / 1_000_000) * config.inputCreditsPerMillionTokens +
-    (outputTokens / 1_000_000) * config.outputCreditsPerMillionTokens;
-  return base * markup;
+  return quoteChatComputePoints({
+    inputTokens,
+    outputTokens,
+    cachedTokens,
+    inputRmbPerMillion: config.inputCreditsPerMillionTokens,
+    outputRmbPerMillion: config.outputCreditsPerMillionTokens,
+    cachedRmbPerMillion: config.cachedRmbPerMillionTokens,
+    markupRatio: config.markupRatio,
+  });
 }
 
 export function priceImageCreditsFromConfig(config: ModelPricingConfig): number {
-  const markup = config.markupRatio > 0 ? config.markupRatio : 1;
-  return config.imageCreditsPerGeneration * markup;
+  return imageFixedChargePoints(
+    config.imageCreditsPerGeneration,
+    config.markupRatio
+  );
 }
 
-/** Chat token credits — DB model_pricing first, then pricing.ts fallback. */
+/** Chat token points — DB model_pricing rates are RMB per 1,000,000 tokens. */
 export async function priceCreditsFor(
   model: string,
   inputTokens: number,
   outputTokens: number,
-  tenantId?: string | null
+  tenantId?: string | null,
+  cachedTokens = 0
 ): Promise<number> {
-  const fromDb = await getModelPricing(model);
-  let base: number;
-  if (fromDb?.billingType === "chat") {
-    base = priceChatCreditsFromConfig(fromDb, inputTokens, outputTokens);
-  } else {
-    base = priceFor(model, inputTokens, outputTokens);
+  if (await isBlockedVideoModel(model)) {
+    throw videoBillingNotAvailableError(model);
   }
+  const fromDb = await getModelPricing(model);
+  if (fromDb?.billingType === "video") {
+    throw videoBillingNotAvailableError(model);
+  }
+  if (fromDb?.billingType === "chat") {
+    let { totalRmb } = chatUsageRmb({
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      inputRmbPerMillion: fromDb.inputCreditsPerMillionTokens,
+      outputRmbPerMillion: fromDb.outputCreditsPerMillionTokens,
+      cachedRmbPerMillion: fromDb.cachedRmbPerMillionTokens,
+    });
+    const markup = fromDb.markupRatio > 0 ? fromDb.markupRatio : 1;
+    totalRmb *= markup;
+    if (tenantId && totalRmb > 0) {
+      const { getTenantPriceMultiplier } = await import("../tenants/resolve.js");
+      const multiplier = await getTenantPriceMultiplier(tenantId, model);
+      if (multiplier > 0) totalRmb *= multiplier;
+    }
+    return rmbToComputePoints(totalRmb);
+  }
+  const base = priceFor(model, inputTokens, outputTokens);
   if (!tenantId || !(base > 0)) return base;
   const { applyTenantPriceMultiplier } = await import("../tenants/resolve.js");
   return applyTenantPriceMultiplier(base, tenantId, model);
@@ -332,7 +456,13 @@ export async function priceCreditsForImage(
   model: string,
   tenantId?: string | null
 ): Promise<number> {
+  if (await isBlockedVideoModel(model)) {
+    throw videoBillingNotAvailableError(model);
+  }
   const fromDb = await getModelPricing(model);
+  if (fromDb?.billingType === "video") {
+    throw videoBillingNotAvailableError(model);
+  }
   let base: number;
   if (fromDb?.billingType === "image") {
     base = priceImageCreditsFromConfig(fromDb);
@@ -460,6 +590,13 @@ async function listAvailableModelIdsFromDb(
     if (!pricing) continue;
     if (!(pricing.enabled === true || pricing.billable === true)) continue;
 
+    if (isVideoBlockedFromSettlement({
+      billingType: pricing.billing_type,
+      modelType: row.model_type,
+    })) {
+      continue;
+    }
+
     const resolvedType =
       pricing.billing_type === "image" || pricing.billing_mode === "per_image"
         ? "image"
@@ -530,11 +667,19 @@ async function isModelAllowedFromDb(
   // visible=false still allows an enabled, priced model to be called.
   // Public lists check visible separately.
   const modelEnabled = modelResult.data.enabled === true;
+  const modelType = modelResult.data.model_type;
+  if (
+    isVideoBlockedFromSettlement({
+      billingType: pricing.billing_type,
+      modelType,
+    })
+  ) {
+    return false;
+  }
   const resolvedType =
     pricing.billing_type === "image" || pricing.billing_mode === "per_image"
       ? "image"
       : "chat";
-  const modelType = modelResult.data.model_type;
   const asNumber = (value: number | string | null | undefined): number => {
     if (typeof value === "number" && Number.isFinite(value)) return value;
     if (typeof value === "string" && value.trim() !== "") {

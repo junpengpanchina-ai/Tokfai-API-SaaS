@@ -8,6 +8,8 @@ export type NormalizedChatUsage = {
   promptTokens: number | null;
   completionTokens: number | null;
   totalTokens: number | null;
+  /** Subset of prompt tokens billed at the cached RMB rate. */
+  cachedTokens?: number | null;
 };
 
 /** UTF-8 bytes per estimated token (temporary conservative heuristic). */
@@ -79,6 +81,7 @@ export function estimateChatUsageFromPayload(args: {
     promptTokens,
     completionTokens,
     totalTokens: promptTokens + completionTokens,
+    cachedTokens: 0,
   };
 }
 
@@ -94,6 +97,7 @@ export function coalesceUpstreamUsageTotal(
       promptTokens: usage.promptTokens,
       completionTokens: usage.completionTokens,
       totalTokens: prompt + completion,
+      cachedTokens: usage.cachedTokens ?? 0,
     };
   }
   return usage;

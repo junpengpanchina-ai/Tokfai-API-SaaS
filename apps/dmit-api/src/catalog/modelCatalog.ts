@@ -1,5 +1,6 @@
 export {
   getModelPricing,
+  isBlockedVideoModel,
   isModelAllowedForChat,
   isModelAllowedForImage,
   listAvailableChatModelIds,

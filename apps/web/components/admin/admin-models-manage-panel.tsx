@@ -26,6 +26,7 @@ import {
   updateAdminModel,
   type AdminBulkResult,
   type AdminModelListItem,
+  type UpstreamPreviewCounts,
   type UpstreamPreviewItem,
 } from "@/lib/admin/client";
 import { shouldApplyModelLoad } from "@/lib/admin/model-load-race";
@@ -43,6 +44,20 @@ import { formatDateTime } from "@/lib/format";
 import { useI18n } from "@/lib/i18n/i18n-provider";
 
 type PanelMode = "list" | "create" | "edit";
+
+const UPSTREAM_IMPORT_CAP = 100;
+
+const EMPTY_UPSTREAM_COUNTS: UpstreamPreviewCounts = {
+  upstream_only: 0,
+  existing: 0,
+  changed: 0,
+  local_only: 0,
+  invalid: 0,
+};
+
+function upstreamOnlyItems(items: UpstreamPreviewItem[]): UpstreamPreviewItem[] {
+  return items.filter((item) => item.diff === "upstream_only");
+}
 
 function formatBulkMessage(result: AdminBulkResult): string {
   return `成功 ${result.success}，跳过 ${result.skipped}，失败 ${result.failed}`;
@@ -96,6 +111,7 @@ export function AdminModelsManagePanel() {
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
   const [bulkRunning, setBulkRunning] = useState(false);
   const [previewItems, setPreviewItems] = useState<UpstreamPreviewItem[]>([]);
+  const [previewCounts, setPreviewCounts] = useState<UpstreamPreviewCounts>(EMPTY_UPSTREAM_COUNTS);
   const [previewPick, setPreviewPick] = useState<string[]>([]);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
@@ -188,6 +204,7 @@ export function AdminModelsManagePanel() {
     try {
       const preview = await fetchUpstreamModelPreview();
       setPreviewItems(preview.items);
+      setPreviewCounts({ ...EMPTY_UPSTREAM_COUNTS, ...preview.counts });
       setPreviewPick([]);
     } catch (error) {
       setPreviewItems([]);
@@ -207,7 +224,15 @@ export function AdminModelsManagePanel() {
       const result = await bulkAdminModelAction({
         action: "import",
         ids: previewPick,
-        models: previewPick.map((id) => ({ id, provider: "grsai" })),
+        models: previewPick.map((id) => {
+          const item = previewItems.find((row) => row.id === id);
+          return {
+            id,
+            provider: "grsai",
+            display_name: item?.display_name ?? undefined,
+            model_type: item?.model_type ?? "other",
+          };
+        }),
         idempotency_key:
           typeof crypto !== "undefined" && "randomUUID" in crypto
             ? crypto.randomUUID()
@@ -521,35 +546,99 @@ export function AdminModelsManagePanel() {
           </div>
           {bulkMessage ? <p className="text-sm text-muted-foreground">{bulkMessage}</p> : null}
           {previewError ? <p className="text-sm text-destructive">{previewError}</p> : null}
-          {previewItems.some((item) => item.diff === "upstream_only") ? (
-            <div className="flex flex-col gap-2">
+          {previewItems.length > 0 ? (
+            <div className="flex flex-col gap-3">
               <p className="text-sm text-muted-foreground">
-                只导入勾选的新模型。导入后保持关闭，不能一键全部公开。
+                新增 {previewCounts.upstream_only} · 已存在 {previewCounts.existing} · 资料变化{" "}
+                {previewCounts.changed} · 本地独有 {previewCounts.local_only} · 非法 ID{" "}
+                {previewCounts.invalid}
               </p>
-              <div className="max-h-40 overflow-auto rounded border p-2">
-                {previewItems
-                  .filter((item) => item.diff === "upstream_only")
-                  .slice(0, 100)
-                  .map((item) => (
-                    <label key={item.id} className="flex items-center gap-2 py-1 font-mono text-xs">
-                      <input
-                        type="checkbox"
-                        checked={previewPick.includes(item.id)}
-                        onChange={() =>
-                          setPreviewPick((current) =>
-                            current.includes(item.id)
-                              ? current.filter((id) => id !== item.id)
-                              : [...current, item.id]
-                          )
-                        }
-                      />
-                      {item.id}
-                    </label>
-                  ))}
-              </div>
-              <Button type="button" size="sm" disabled={bulkRunning || previewPick.length === 0} onClick={() => void importPicked()}>
-                导入所选（保持关闭）
-              </Button>
+              <p className="text-sm text-muted-foreground">
+                只导入勾选的新模型，一次最多 {UPSTREAM_IMPORT_CAP} 个。导入后保持关闭，不能调用，也不计费。资料变化和本地独有只提示，不会自动修改。
+              </p>
+              {upstreamOnlyItems(previewItems).length > 0 ? (
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        setPreviewPick(
+                          upstreamOnlyItems(previewItems)
+                            .slice(0, UPSTREAM_IMPORT_CAP)
+                            .map((item) => item.id)
+                        )
+                      }
+                    >
+                      全选新模型
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setPreviewPick([])}
+                    >
+                      清空选择
+                    </Button>
+                  </div>
+                  <div className="max-h-48 overflow-auto rounded border p-2">
+                    {upstreamOnlyItems(previewItems).map((item) => {
+                      const checked = previewPick.includes(item.id);
+                      const capped = !checked && previewPick.length >= UPSTREAM_IMPORT_CAP;
+                      return (
+                        <label key={item.id} className="flex items-center gap-2 py-1 text-xs">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={capped}
+                            onChange={() =>
+                              setPreviewPick((current) => {
+                                if (current.includes(item.id)) {
+                                  return current.filter((id) => id !== item.id);
+                                }
+                                if (current.length >= UPSTREAM_IMPORT_CAP) return current;
+                                return [...current, item.id];
+                              })
+                            }
+                          />
+                          <span className="font-mono">{item.id}</span>
+                          <span>{item.display_name || "未命名"}</span>
+                          <span className="text-muted-foreground">{item.model_type ?? "other"}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={bulkRunning || previewPick.length === 0}
+                    onClick={() => void importPicked()}
+                  >
+                    导入所选（保持关闭）
+                  </Button>
+                </div>
+              ) : null}
+              {previewItems.some((item) => item.diff === "changed") ? (
+                <p className="text-sm text-muted-foreground">
+                  资料变化：
+                  {previewItems
+                    .filter((item) => item.diff === "changed")
+                    .map((item) => `${item.id}${item.reason ? ` (${item.reason})` : ""}`)
+                    .join("，")}
+                  。这些模型不会自动更新。
+                </p>
+              ) : null}
+              {previewItems.some((item) => item.diff === "local_only") ? (
+                <p className="text-sm text-muted-foreground">
+                  本地独有：
+                  {previewItems
+                    .filter((item) => item.diff === "local_only")
+                    .map((item) => item.id)
+                    .join("，")}
+                  。这不是上游下架，不会自动处理。
+                </p>
+              ) : null}
             </div>
           ) : null}
         </CardContent>
