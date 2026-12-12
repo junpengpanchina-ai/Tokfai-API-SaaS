@@ -1413,7 +1413,8 @@ export async function updateAdminModel(
     });
     return { ok: false, status: 400, error: publishBlock };
   }
-  if (nextEnabled && nextVisible) {
+  const alreadyPublic = existing.enabled === true && existing.visible === true;
+  if (nextEnabled && nextVisible && !alreadyPublic) {
     const admissionBlock = await admissionPublishBlock(id);
     if (admissionBlock) {
       await auditAdminModelWrite(ctx, {

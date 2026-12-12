@@ -30,6 +30,7 @@ function sampleFrom(body: Record<string, unknown>): AdmissionSample {
     ledgerMismatches: pick("ledger_mismatches"),
     duplicateCharges: pick("duplicate_charges"),
     unexpectedRefunds: pick("unexpected_refunds"),
+    negativeMarginOrders: pick("negative_margin_orders"),
     backlog: pick("backlog"),
     marginRate: body.margin_rate === undefined ? undefined : body.margin_rate === null ? null : Number(body.margin_rate),
   };

@@ -9,6 +9,7 @@ create table if not exists public.model_verification_campaigns (
   ledger_mismatches integer not null default 0,
   duplicate_charges integer not null default 0,
   unexpected_refunds integer not null default 0,
+  negative_margin_orders integer not null default 0,
   backlog integer not null default 0,
   margin_rate numeric(8, 6),
   created_at timestamptz not null default now(),
@@ -26,6 +27,7 @@ begin
         and ledger_mismatches >= 0
         and duplicate_charges >= 0
         and unexpected_refunds >= 0
+        and negative_margin_orders >= 0
         and backlog >= 0
       );
   end if;
@@ -36,4 +38,4 @@ revoke all on table public.model_verification_campaigns from public, anon, authe
 grant all on table public.model_verification_campaigns to service_role;
 
 comment on table public.model_verification_campaigns is
-  'New-model sample counters. Absence of a row leaves existing Chat and Image publish rules unchanged.';
+  'Opt-in counters for a newly imported model that is not yet public. Calls are cumulative attempts. Existing sold Chat and Image models stay on their current publish path.';
