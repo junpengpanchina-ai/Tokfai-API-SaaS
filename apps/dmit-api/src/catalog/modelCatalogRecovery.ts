@@ -436,6 +436,17 @@ export function parseUpstreamCatalogRow(
   };
 }
 
+/**
+ * Upstream type is informational until an admin adds pricing and publishes.
+ * Unknown or missing values must not silently become billable Chat models.
+ */
+export function normalizeUpstreamModelType(value: unknown): RecoveryModelType {
+  if (value === "image" || value === "video" || value === "chat") {
+    return value;
+  }
+  return "other";
+}
+
 export function deriveBulkAuditKey(args: {
   bulkKey: string;
   action: string;
@@ -539,10 +550,22 @@ export function classifyUpstreamModels(
       continue;
     }
     const reasons: string[] = [];
-    const upstreamName = (item.display_name ?? item.owned_by ?? "").trim();
-    const localName = (current.display_name ?? current.provider ?? "").trim();
-    if (upstreamName && localName && upstreamName !== localName) {
+    const upstreamDisplay = (item.display_name ?? "").trim();
+    const localDisplay = (current.display_name ?? "").trim();
+    if (upstreamDisplay && localDisplay && upstreamDisplay !== localDisplay) {
       reasons.push("display_name");
+    }
+    const upstreamOwner = (item.owned_by ?? "").trim();
+    const localProvider = (current.provider ?? "").trim();
+    if (upstreamOwner && localProvider && upstreamOwner !== localProvider) {
+      reasons.push("provider");
+    }
+    if (!reasons.includes("display_name") && !reasons.includes("provider")) {
+      const upstreamName = (item.display_name ?? item.owned_by ?? "").trim();
+      const localName = (current.display_name ?? current.provider ?? "").trim();
+      if (upstreamName && localName && upstreamName !== localName) {
+        reasons.push("display_name");
+      }
     }
     if (
       item.type_explicit === true &&

@@ -111,7 +111,7 @@ export function AdminModelsManagePanel() {
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
   const [bulkRunning, setBulkRunning] = useState(false);
   const [previewItems, setPreviewItems] = useState<UpstreamPreviewItem[]>([]);
-  const [previewCounts, setPreviewCounts] = useState<UpstreamPreviewCounts>(EMPTY_UPSTREAM_COUNTS);
+  const [previewCounts, setPreviewCounts] = useState<UpstreamPreviewCounts | null>(null);
   const [previewPick, setPreviewPick] = useState<string[]>([]);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
@@ -208,6 +208,7 @@ export function AdminModelsManagePanel() {
       setPreviewPick([]);
     } catch (error) {
       setPreviewItems([]);
+      setPreviewCounts(null);
       setPreviewError(formatModelError(error, t).message);
     }
   }
@@ -229,7 +230,7 @@ export function AdminModelsManagePanel() {
           return {
             id,
             provider: "grsai",
-            display_name: item?.display_name ?? undefined,
+            display_name: item?.display_name?.trim() || id,
             model_type: item?.model_type ?? "other",
           };
         }),
@@ -238,9 +239,11 @@ export function AdminModelsManagePanel() {
             ? crypto.randomUUID()
             : `import-${Date.now()}`,
       });
-      setBulkMessage(formatBulkMessage(result));
+      const message = formatBulkMessage(result);
+      setBulkMessage(message);
       setPreviewPick([]);
-      await loadModels();
+      await Promise.all([loadModels(), loadPreview()]);
+      setBulkMessage(message);
     } catch (error) {
       setBulkMessage(formatModelError(error, t).message);
     } finally {
@@ -546,12 +549,21 @@ export function AdminModelsManagePanel() {
           </div>
           {bulkMessage ? <p className="text-sm text-muted-foreground">{bulkMessage}</p> : null}
           {previewError ? <p className="text-sm text-destructive">{previewError}</p> : null}
+          {previewCounts ? (
+            <div className="flex flex-wrap gap-2 text-xs">
+              <Badge variant="secondary">上游新增 {previewCounts.upstream_only ?? 0}</Badge>
+              <Badge variant="outline">已存在 {previewCounts.existing ?? 0}</Badge>
+              <Badge variant="warning">资料变化 {previewCounts.changed ?? 0}</Badge>
+              <Badge variant="outline">本地独有 {previewCounts.local_only ?? 0}</Badge>
+              <Badge variant="destructive">非法 ID {previewCounts.invalid ?? 0}</Badge>
+            </div>
+          ) : null}
           {previewItems.length > 0 ? (
             <div className="flex flex-col gap-3">
               <p className="text-sm text-muted-foreground">
-                新增 {previewCounts.upstream_only} · 已存在 {previewCounts.existing} · 资料变化{" "}
-                {previewCounts.changed} · 本地独有 {previewCounts.local_only} · 非法 ID{" "}
-                {previewCounts.invalid}
+                新增 {previewCounts?.upstream_only ?? 0} · 已存在 {previewCounts?.existing ?? 0} · 资料变化{" "}
+                {previewCounts?.changed ?? 0} · 本地独有 {previewCounts?.local_only ?? 0} · 非法 ID{" "}
+                {previewCounts?.invalid ?? 0}
               </p>
               <p className="text-sm text-muted-foreground">
                 只导入勾选的新模型，一次最多 {UPSTREAM_IMPORT_CAP} 个。导入后保持关闭，不能调用，也不计费。资料变化和本地独有只提示，不会自动修改。

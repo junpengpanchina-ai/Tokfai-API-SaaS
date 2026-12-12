@@ -899,6 +899,103 @@ export async function fetchAdminPricing(): Promise<AdminPricingRow[]> {
   return Array.isArray(res.data) ? res.data : [];
 }
 
+export type AdminMarginComponent = {
+  key: "input" | "output" | "cached" | "image" | "video";
+  unit:
+    | "rmb_per_million_tokens"
+    | "rmb_per_generation"
+    | "rmb_per_second"
+    | "rmb_per_request"
+    | "unspecified";
+  retail_rmb: number | null;
+  cost_rmb: number | null;
+  margin_rmb: number | null;
+  margin_rate: number | null;
+  cost_pending: boolean;
+  price_missing: boolean;
+  zero_price: boolean;
+  negative: boolean;
+  unit_mismatch: boolean;
+};
+
+export type AdminMarginQuote = {
+  model_id: string;
+  display_name: string | null;
+  model_type: string | null;
+  family: "chat" | "image" | "video" | "unclassified";
+  unclassified: boolean;
+  cost_effective_from: string | null;
+  cost_source: "manual" | "invoice" | "provider_statement" | null;
+  components: AdminMarginComponent[];
+};
+
+export type AdminMarginPurchase = {
+  id: string;
+  provider: "grsai";
+  paid_rmb: number;
+  upstream_credits: number;
+  payment_fee_rmb: number;
+  fx_loss_rmb: number;
+  total_cost_rmb: number;
+  unit_credit_cost_rmb: number;
+  purchased_at: string;
+  note: string | null;
+  voucher_ref: string | null;
+  created_at: string;
+};
+
+export type AdminMarginDashboard = {
+  summary: {
+    provider: "grsai";
+    cumulative_purchase_rmb: number;
+    weighted_unit_cost_rmb: number | null;
+    models_with_cost: number;
+    models_cost_pending: number;
+    negative_margin_models: number;
+    economics_scope: "unit";
+    revenue_rmb: null;
+  };
+  purchases: AdminMarginPurchase[];
+  quotes: AdminMarginQuote[];
+};
+
+export async function fetchAdminMargin(): Promise<AdminMarginDashboard> {
+  const res = await fetchAdminApi<{ data: AdminMarginDashboard }>("/admin/margin");
+  return res.data;
+}
+
+export async function createAdminMarginPurchase(
+  body: {
+    paid_rmb: number;
+    upstream_credits: number;
+    payment_fee_rmb: number;
+    fx_loss_rmb: number;
+    purchased_at: string;
+    note?: string;
+    voucher_ref?: string;
+  },
+  idempotencyKey: string
+): Promise<AdminMarginPurchase> {
+  const res = await fetchAdminApi<{ data: AdminMarginPurchase }>("/admin/margin/purchases", {
+    method: "POST",
+    json: { ...body, provider: "grsai" },
+    idempotencyKey,
+  });
+  return res.data;
+}
+
+export async function createAdminMarginCost(
+  body: Record<string, unknown>,
+  idempotencyKey: string
+): Promise<unknown> {
+  const res = await fetchAdminApi<{ data: unknown }>("/admin/margin/costs", {
+    method: "POST",
+    json: body,
+    idempotencyKey,
+  });
+  return res.data;
+}
+
 export async function updateAdminPricing(
   modelId: string,
   body: AdminPricingUpdateBody
@@ -1409,5 +1506,89 @@ export async function fetchAdminTenantEconomics(
   const res = await fetchAdminApi<{ data: AdminTenantEconomics }>(
     `/admin/tenants/${encodeURIComponent(tenantId)}/economics`
   );
+  return res.data;
+}
+
+export type AdminVideoVariant = {
+  id: string;
+  model_id: string;
+  variant_key: string;
+  provider: string;
+  resolution: string;
+  min_duration_seconds: number;
+  max_duration_seconds: number;
+  supports_text: boolean;
+  supports_first_frame: boolean;
+  supports_reference_image: boolean;
+  supports_audio: boolean;
+  sale_unit: "per_second" | "per_request";
+  sale_points_per_unit: number;
+  enabled: boolean;
+  upstream_cost_rmb: number | null;
+  max_active_points_per_rmb: number | null;
+  floor_revenue_rmb: number | null;
+  floor_gross_profit_rmb: number | null;
+  floor_gross_margin: number | null;
+  target_gross_margin: number;
+  min_safe_sale_points: number | null;
+  suggested_sale_points: number | null;
+  allow_enable: boolean;
+  blocks: string[];
+};
+
+export type AdminVideoDashboard = {
+  route_enabled: boolean;
+  upstream_configured: boolean;
+  target_gross_margin: number;
+  max_active_points_per_rmb: number | null;
+  smoke_passed: boolean;
+  billing_consistency_clear: boolean;
+  summary: {
+    success_rate: number | null;
+    processing: number;
+    manual_review: number;
+    failure_reasons: Array<{ code: string; count: number }>;
+  };
+  models: Array<{ id: string; display_name: string | null; provider: string | null; enabled: boolean; visible: boolean }>;
+  variants: AdminVideoVariant[];
+  jobs: Array<{ id: string; status: string; model_id: string | null; reserved_points: number; error_code: string | null; created_at: string }>;
+};
+
+export async function fetchAdminVideo(): Promise<AdminVideoDashboard> {
+  const res = await fetchAdminApi<{ data: AdminVideoDashboard }>("/admin/video");
+  return res.data;
+}
+
+export async function updateAdminVideoVariant(
+  id: string,
+  body: { sale_points_per_unit?: number; enabled?: boolean; sale_unit?: "per_second" | "per_request" }
+) {
+  const res = await fetchAdminApi<{ data: AdminVideoVariant }>(
+    `/admin/video/variants/${encodeURIComponent(id)}`,
+    { method: "PATCH", json: body, idempotencyKey: crypto.randomUUID() }
+  );
+  return res.data;
+}
+
+export async function resolveAdminVideoJob(id: string, action: "refund" | "settle", resultUrl?: string) {
+  const res = await fetchAdminApi<{ data: { id: string; action: string } }>(
+    `/admin/video/jobs/${encodeURIComponent(id)}/${action}`,
+    { method: "POST", json: resultUrl ? { result_url: resultUrl } : {}, idempotencyKey: crypto.randomUUID() }
+  );
+  return res.data;
+}
+
+export async function createAdminVideoVariant(body: {
+  model_id: string;
+  resolution: string;
+  sale_unit: "per_second" | "per_request";
+  sale_points_per_unit: number;
+  variant_key?: string;
+}) {
+  const res = await fetchAdminApi<{ data: AdminVideoVariant }>("/admin/video/variants", {
+    method: "POST",
+    json: body,
+    idempotencyKey: crypto.randomUUID(),
+  });
   return res.data;
 }
