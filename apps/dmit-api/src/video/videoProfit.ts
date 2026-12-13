@@ -1,15 +1,18 @@
 /** Conservative video margin from active recharge plans. No fixed points-per-RMB constant. */
 
 export const DEFAULT_VIDEO_TARGET_GROSS_MARGIN = 0.3;
+export const VIDEO_WARN_GROSS_MARGIN = 0.35;
 export const VIDEO_SALE_POINT_STEP = 50;
 
 export type VideoProfitBlock =
+  | "missing_variant_cost"
   | "upstream_cost_missing"
   | "recharge_plan_missing"
   | "sale_price_missing"
   | "sale_unit_missing"
   | "negative_margin"
   | "margin_below_floor"
+  | "margin_below_warning"
   | "provider_unconfigured"
   | "route_disabled";
 
@@ -32,7 +35,31 @@ export type VideoProfitInput = {
   routeEnabled: boolean;
   upstreamConfigured: boolean;
   protocolConfirmed: boolean;
+  /** False when this resolution has no exact cost row. Omitted keeps the legacy missing-cost block. */
+  variantCostMatched?: boolean;
 };
+
+export type VariantCostRow = {
+  model_id: string;
+  variant_key?: string | null;
+  video_unit: string | null;
+  video_rmb_per_unit: number | string | null;
+  effective_from?: string | null;
+};
+
+/** Exact model + resolution + unit. A null key or another resolution is not a match. */
+export function selectVariantCost<T extends VariantCostRow>(
+  costs: T[],
+  modelId: string,
+  variantKey: string | null | undefined,
+  saleUnit: string | null
+): T | undefined {
+  const key = variantKey?.trim() ?? "";
+  if (!key || !saleUnit) return undefined;
+  return costs
+    .filter((row) => row.model_id === modelId && row.variant_key === key && row.video_unit === saleUnit)
+    .sort((left, right) => String(right.effective_from ?? "").localeCompare(String(left.effective_from ?? "")))[0];
+}
 
 export type VideoProfitQuote = {
   max_active_points_per_rmb: number | null;
@@ -95,7 +122,7 @@ export function evaluateVideoProfit(input: VideoProfitInput): VideoProfitQuote {
   const pointsPerRmb = maxActivePointsPerRmb(input.plans);
   if (!saleUnitOk) blocks.push("sale_unit_missing");
   if (!priceOk) blocks.push("sale_price_missing");
-  if (!costOk) blocks.push("upstream_cost_missing");
+  if (!costOk) blocks.push(input.variantCostMatched === false ? "missing_variant_cost" : "upstream_cost_missing");
   if (pointsPerRmb == null) blocks.push("recharge_plan_missing");
   if (!input.upstreamConfigured || !input.protocolConfirmed) blocks.push("provider_unconfigured");
   if (!input.routeEnabled) blocks.push("route_disabled");
@@ -118,6 +145,17 @@ export function evaluateVideoProfit(input: VideoProfitInput): VideoProfitQuote {
     if (priceOk && floorProfit != null && floorProfit <= 0) blocks.push("negative_margin");
     else if (priceOk && input.salePoints! < minSafe) blocks.push("margin_below_floor");
   }
+  const marginMicro = floorMargin == null ? null : Math.round(floorMargin * 1_000_000);
+  if (
+    marginMicro != null &&
+    marginMicro >= Math.round(DEFAULT_VIDEO_TARGET_GROSS_MARGIN * 1_000_000) &&
+    marginMicro < Math.round(VIDEO_WARN_GROSS_MARGIN * 1_000_000) &&
+    !blocks.includes("negative_margin") &&
+    !blocks.includes("margin_below_floor")
+  ) {
+    blocks.push("margin_below_warning");
+  }
+  const hardBlocks = blocks.filter((block) => block !== "margin_below_warning");
   return {
     max_active_points_per_rmb: pointsPerRmb,
     floor_revenue_rmb: floorRevenue,
@@ -126,7 +164,7 @@ export function evaluateVideoProfit(input: VideoProfitInput): VideoProfitQuote {
     target_gross_margin: assertTargetInRange(target) ? target : DEFAULT_VIDEO_TARGET_GROSS_MARGIN,
     min_safe_sale_points: minSafe,
     suggested_sale_points: suggested,
-    allow_enable: blocks.length === 0 && assertTargetInRange(target),
+    allow_enable: hardBlocks.length === 0 && assertTargetInRange(target),
     blocks,
   };
 }
@@ -146,7 +184,9 @@ export function parseVideoTestUserIds(raw: string | undefined): string[] {
 }
 
 export function profitMathAllows(quote: VideoProfitQuote): boolean {
-  return !quote.blocks.some((block) => block !== "route_disabled" && block !== "provider_unconfigured");
+  return !quote.blocks.some((block) =>
+    block !== "route_disabled" && block !== "provider_unconfigured" && block !== "margin_below_warning"
+  );
 }
 
 export function decideVideoAccess(input: {

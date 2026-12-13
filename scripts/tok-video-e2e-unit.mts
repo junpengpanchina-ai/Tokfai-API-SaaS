@@ -8,11 +8,13 @@ import { readFileSync } from "node:fs";
 import { isSellableVideoModel } from "../apps/dmit-api/src/video/videoCatalog.ts";
 import {
   DEFAULT_VIDEO_TARGET_GROSS_MARGIN,
+  VIDEO_WARN_GROSS_MARGIN,
   decideVideoAccess,
   evaluateVideoProfit,
   maxActivePointsPerRmb,
   minSafeSalePoints,
   profitMathAllows,
+  selectVariantCost,
   suggestedSalePoints,
   type RechargePlanRateInput,
 } from "../apps/dmit-api/src/video/videoProfit.ts";
@@ -311,6 +313,31 @@ async function main() {
     assert.ok((quote.floor_gross_margin ?? 0) >= DEFAULT_VIDEO_TARGET_GROSS_MARGIN);
   }
   assert.equal(approved[1]?.floor_gross_margin, 0.3);
+  assert.equal(approved[1]?.blocks.includes("margin_below_warning"), true);
+  assert.equal(approved[1]?.allow_enable, true);
+  const clear = evaluateVideoProfit({ ...gate, salePoints: 1000, upstreamCostRmb: 0.05 });
+  assert.equal(clear.allow_enable, true);
+  assert.ok((clear.floor_gross_margin ?? 0) >= VIDEO_WARN_GROSS_MARGIN);
+  assert.equal(clear.blocks.includes("margin_below_warning"), false);
+  const variantCosts = [
+    { model_id: "minimax-h3", variant_key: "480p", video_unit: "per_second", video_rmb_per_unit: 0.05, effective_from: "2026-01-02T00:00:00Z" },
+    { model_id: "minimax-h3", variant_key: "480p", video_unit: "per_second", video_rmb_per_unit: 0.99, effective_from: "2025-01-01T00:00:00Z" },
+    { model_id: "minimax-h3", variant_key: "768p", video_unit: "per_second", video_rmb_per_unit: 0.07, effective_from: "2026-01-02T00:00:00Z" },
+    { model_id: "minimax-h3", variant_key: "1080p", video_unit: "per_second", video_rmb_per_unit: 0.15, effective_from: "2026-01-02T00:00:00Z" },
+    { model_id: "minimax-h3", variant_key: null, video_unit: "per_second", video_rmb_per_unit: 0.01, effective_from: "2026-12-01T00:00:00Z" },
+    { model_id: "other-video", variant_key: "480p", video_unit: "per_second", video_rmb_per_unit: 9, effective_from: "2026-12-01T00:00:00Z" },
+  ];
+  assert.equal(selectVariantCost(variantCosts, "minimax-h3", "480p", "per_second")?.video_rmb_per_unit, 0.05);
+  assert.equal(selectVariantCost(variantCosts, "minimax-h3", "768p", "per_second")?.video_rmb_per_unit, 0.07);
+  assert.equal(selectVariantCost(variantCosts, "minimax-h3", "1080p", "per_second")?.video_rmb_per_unit, 0.15);
+  assert.notEqual(selectVariantCost(variantCosts, "minimax-h3", "480p", "per_second")?.video_rmb_per_unit, 0.07);
+  assert.notEqual(selectVariantCost(variantCosts, "minimax-h3", "480p", "per_second")?.video_rmb_per_unit, 0.15);
+  assert.equal(selectVariantCost(variantCosts, "minimax-h3", "720p", "per_second"), undefined);
+  const missingVariant = evaluateVideoProfit({ ...gate, salePoints: 900, upstreamCostRmb: null, variantCostMatched: false });
+  assert.equal(missingVariant.allow_enable, false);
+  assert.equal(missingVariant.blocks.includes("missing_variant_cost"), true);
+  assert.equal(missingVariant.blocks.includes("upstream_cost_missing"), false);
+  assert.equal(profitMathAllows(missingVariant), false);
   assert.equal(evaluateVideoProfit({ ...gate, salePoints: 900, upstreamCostRmb: null }).blocks.includes("upstream_cost_missing"), true);
   assert.equal(evaluateVideoProfit({ ...gate, plans: [], salePoints: 900, upstreamCostRmb: 0.05 }).blocks.includes("recharge_plan_missing"), true);
   assert.equal(evaluateVideoProfit({ ...gate, salePoints: 900, upstreamCostRmb: 0.05, routeEnabled: false }).allow_enable, false);
@@ -377,6 +404,16 @@ async function main() {
   assert.ok(dbSource.includes("evaluateVideoProfit"));
   assert.ok(dbSource.includes("profitMathAllows"));
   assert.ok(dbSource.includes("DEFAULT_VIDEO_TARGET_GROSS_MARGIN"));
+  assert.ok(dbSource.includes("selectVariantCost"));
+  assert.equal(dbSource.includes("function latestCost"), false);
+  assert.ok(dbSource.indexOf("missing_variant_cost") < dbSource.indexOf("reserve_video_credits"));
+  assert.ok(dbSource.indexOf("missing_variant_cost") < dbSource.indexOf("client().submit"));
+  const costMigration = readFileSync(new URL("../supabase/migrations/0047_model_cost_variant_key.sql", import.meta.url), "utf8");
+  assert.ok(costMigration.includes("variant_key"));
+  assert.ok(costMigration.includes("missing_variant_cost"));
+  assert.ok(costMigration.includes("variant_key = p_variant_key"));
+  assert.equal(costMigration.includes("record_usage_and_debit"), false);
+  assert.equal(costMigration.includes("debit_credits"), false);
   assert.ok(sql.includes("enabled = false"));
   const profitSource = readFileSync(new URL("../apps/dmit-api/src/video/videoProfit.ts", import.meta.url), "utf8");
   assert.equal(profitSource.includes("12000"), false);

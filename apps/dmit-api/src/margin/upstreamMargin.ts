@@ -47,6 +47,8 @@ export type CostDraft = {
   image_rmb_per_generation: number | null;
   video_unit: VideoUnit | null;
   video_rmb_per_unit: number | null;
+  /** Set only for a video resolution. Chat and image drafts leave this empty. */
+  variant_key?: string | null;
   effective_from: string;
   source: CostSource;
 };
@@ -554,6 +556,7 @@ export function validateCost(
         image_rmb_per_generation: null,
         video_unit: null,
         video_rmb_per_unit: null,
+        variant_key: null,
         effective_from: effective.value,
         source: source as CostSource,
       },
@@ -572,6 +575,7 @@ export function validateCost(
         image_rmb_per_generation: imageRmb.value,
         video_unit: null,
         video_rmb_per_unit: null,
+        variant_key: null,
         effective_from: effective.value,
         source: source as CostSource,
       },
@@ -580,6 +584,9 @@ export function validateCost(
   if (videoUnit == null || videoRmb.value == null) {
     return { ok: false, error: "missing_video_cost" };
   }
+  const variantKey = readVideoVariantKey(input.variant_key);
+  if (!variantKey.ok) return variantKey;
+  if (variantKey.value == null) return { ok: false, error: "missing_variant_key" };
   return {
     ok: true,
     draft: {
@@ -591,10 +598,19 @@ export function validateCost(
       image_rmb_per_generation: null,
       video_unit: videoUnit as VideoUnit,
       video_rmb_per_unit: videoRmb.value,
+      variant_key: variantKey.value,
       effective_from: effective.value,
       source: source as CostSource,
     },
   };
+}
+
+function readVideoVariantKey(raw: unknown): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (raw == null || raw === "") return { ok: true, value: null };
+  if (typeof raw !== "string") return { ok: false, error: "invalid_variant_key" };
+  const key = raw.trim();
+  if (key === "480p" || key === "768p" || key === "1080p") return { ok: true, value: key };
+  return { ok: false, error: "invalid_variant_key" };
 }
 
 function requireActor(actor: MarginActor | null): { ok: true } | { ok: false; error: "admin_required" } {
