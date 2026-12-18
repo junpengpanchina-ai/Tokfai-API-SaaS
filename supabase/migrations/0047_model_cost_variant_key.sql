@@ -5,7 +5,10 @@
 -- A missing resolution cost stays missing. Another resolution is not a substitute.
 -- Chat and image rows keep variant_key null. This file does not rewrite them
 -- and does not change credit settlement.
+-- One transaction: any error rolls back the column, trigger, and functions together.
 -- =============================================================================
+
+begin;
 
 alter table public.model_cost_versions
   add column if not exists variant_key text;
@@ -80,12 +83,13 @@ begin
   end if;
   select video_rmb_per_unit into v_cost
   from public.model_cost_versions
-  where model_id = p_model_id
-    and cost_kind = 'video'
+  where cost_kind = 'video'
+    and model_id = p_model_id
     and variant_key = p_variant_key
     and video_unit = p_sale_unit
+    and effective_from <= now()
     and video_rmb_per_unit > 0
-  order by effective_from desc nulls last
+  order by effective_from desc
   limit 1;
   if v_cost is null then
     return 'missing_variant_cost';
@@ -140,3 +144,5 @@ create trigger video_variant_enforce_profit
   execute function public.video_variant_enforce_profit();
 
 revoke all on function public.video_variant_enforce_profit() from public, anon, authenticated;
+
+commit;
