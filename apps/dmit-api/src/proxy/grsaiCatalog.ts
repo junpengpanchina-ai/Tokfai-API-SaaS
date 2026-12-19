@@ -1,6 +1,6 @@
 /**
  * GRSAI catalog sync rules. Pure functions: no network and no billing writes.
- * Chat sale prices stay on the existing chat path.
+ * Chat token prices stay on the existing chat path.
  */
 
 import {
@@ -11,9 +11,9 @@ import {
   type RechargePlanRateInput,
 } from "../video/videoProfit.js";
 
-export type SyncedModelType = "chat" | "image" | "video" | "other";
+export type SyncedModelType = "chat" | "image" | "video" | "multimodal" | "other";
 export type UpstreamStatus = "available" | "maintenance" | "delisted";
-export type CostUnit = "per_request" | "per_second";
+export type CostUnit = "per_request" | "per_second" | "token";
 
 export type SyncedModel = {
   model_id: string;
@@ -24,12 +24,13 @@ export type SyncedModel = {
   capabilities: Record<string, unknown>;
   cost_rmb: number | null;
   cost_unit: CostUnit | null;
+  input_cost_rmb: number | null;
+  output_cost_rmb: number | null;
   sale_points: number | null;
   sale_unit: CostUnit | null;
   sellable: boolean;
 };
 
-const TYPES = new Set<SyncedModelType>(["chat", "image", "video", "other"]);
 const MAINTENANCE = new Set(["maintenance", "maintain", "disabled", "offline", "unavailable"]);
 const DELISTED = new Set(["delisted", "removed", "deleted"]);
 
@@ -42,6 +43,24 @@ function money(value: unknown): number | null {
   return Number.isFinite(amount) && amount > 0 ? amount : null;
 }
 
+function nested(row: Record<string, unknown>, key: string): Record<string, unknown> | null {
+  const value = row[key];
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+export function readModelType(row: Record<string, unknown>): SyncedModelType {
+  for (const key of ["model_type", "type", "modality"] as const) {
+    const token = text(row[key])?.toLowerCase() ?? "";
+    if (!token || token === "model") continue;
+    if (token === "chat" || token === "text" || token === "llm") return "chat";
+    if (token === "image") return "image";
+    if (token === "video") return "video";
+    if (token === "multimodal" || token === "vision" || token === "vlm") return "multimodal";
+    return "other";
+  }
+  return "other";
+}
+
 export function readUpstreamStatus(row: Record<string, unknown>): UpstreamStatus {
   const raw = text(row.status) ?? text(row.state) ?? text(row.upstream_status);
   const token = raw?.toLowerCase() ?? "";
@@ -50,31 +69,49 @@ export function readUpstreamStatus(row: Record<string, unknown>): UpstreamStatus
   return "available";
 }
 
-export function readCostUnit(row: Record<string, unknown>, modelType: SyncedModelType): CostUnit | null {
+export function readExplicitCostUnit(row: Record<string, unknown>): CostUnit | null {
   const raw = (text(row.cost_unit) ?? text(row.billing_unit) ?? text(row.unit) ?? "").toLowerCase();
   if (raw === "per_second" || raw === "second" || raw === "seconds") return "per_second";
-  if (raw === "per_request" || raw === "request" || raw === "generation") return "per_request";
-  if (modelType === "video") return "per_second";
-  if (modelType === "image" || modelType === "other") return "per_request";
+  if (raw === "per_request" || raw === "per_generation" || raw === "request" || raw === "generation") return "per_request";
+  if (raw === "token" || raw === "tokens" || raw === "per_token") return "token";
   return null;
 }
 
-export function readUpstreamCost(row: Record<string, unknown>): number | null {
-  for (const key of ["cost_rmb", "upstream_cost_rmb", "price_rmb", "cost", "price"]) {
+export function readTokenCosts(row: Record<string, unknown>): { input: number | null; output: number | null } {
+  const pricing = nested(row, "pricing") ?? nested(row, "cost") ?? {};
+  const input = money(row.input_cost_rmb) ?? money(row.input_rmb_per_million) ?? money(row.input_price) ?? money(pricing.input) ?? money(pricing.input_rmb);
+  const output = money(row.output_cost_rmb) ?? money(row.output_rmb_per_million) ?? money(row.output_price) ?? money(pricing.output) ?? money(pricing.output_rmb);
+  return { input, output };
+}
+
+export function readScalarCost(row: Record<string, unknown>): number | null {
+  for (const key of ["cost_rmb", "upstream_cost_rmb", "price_rmb", "generation_cost_rmb"]) {
     const amount = money(row[key]);
     if (amount != null) return amount;
   }
-  return null;
+  const pricing = nested(row, "pricing");
+  return money(pricing?.generation) ?? money(pricing?.per_request) ?? money(pricing?.per_second);
 }
 
 export function parseSyncedModel(row: Record<string, unknown>): SyncedModel | null {
   const modelId = text(row.id) ?? text(row.model) ?? text(row.model_id);
   if (!modelId) return null;
-  const typeToken = (text(row.model_type) ?? text(row.type) ?? "other").toLowerCase();
-  const modelType = TYPES.has(typeToken as SyncedModelType) ? (typeToken as SyncedModelType) : "other";
-  const capabilities = row.capabilities && typeof row.capabilities === "object" && !Array.isArray(row.capabilities)
-    ? (row.capabilities as Record<string, unknown>)
-    : {};
+  const modelType = readModelType(row);
+  const tokens = readTokenCosts(row);
+  const explicitUnit = readExplicitCostUnit(row);
+  const scalar = readScalarCost(row);
+  let costUnit: CostUnit | null = explicitUnit;
+  let costRmb = scalar;
+  if ((modelType === "chat" || modelType === "multimodal") && tokens.input != null && tokens.output != null) {
+    costUnit = "token";
+    costRmb = null;
+  } else if (modelType === "image" && scalar != null && explicitUnit == null) {
+    costUnit = "per_request";
+  } else if (modelType === "chat") {
+    costUnit = tokens.input != null && tokens.output != null ? "token" : null;
+    costRmb = null;
+  }
+  const capabilities = nested(row, "capabilities") ?? {};
   return {
     model_id: modelId,
     display_name: text(row.display_name) ?? text(row.name),
@@ -82,8 +119,10 @@ export function parseSyncedModel(row: Record<string, unknown>): SyncedModel | nu
     model_type: modelType,
     upstream_status: readUpstreamStatus(row),
     capabilities,
-    cost_rmb: readUpstreamCost(row),
-    cost_unit: readCostUnit(row, modelType),
+    cost_rmb: costRmb,
+    cost_unit: costUnit,
+    input_cost_rmb: tokens.input,
+    output_cost_rmb: tokens.output,
     sale_points: null,
     sale_unit: null,
     sellable: false,
@@ -91,16 +130,25 @@ export function parseSyncedModel(row: Record<string, unknown>): SyncedModel | nu
 }
 
 export function quoteSyncedSale(
-  model: Pick<SyncedModel, "model_type" | "upstream_status" | "cost_rmb" | "cost_unit">,
+  model: Pick<SyncedModel, "model_type" | "upstream_status" | "cost_rmb" | "cost_unit" | "input_cost_rmb" | "output_cost_rmb">,
   plans: RechargePlanRateInput[]
 ): { sellable: boolean; sale_points: number | null; sale_unit: CostUnit | null; reason: string | null } {
-  if (model.model_type === "chat") {
-    return { sellable: false, sale_points: null, sale_unit: null, reason: "chat_uses_existing_billing" };
-  }
   if (model.upstream_status !== "available") {
     return { sellable: false, sale_points: null, sale_unit: null, reason: model.upstream_status };
   }
+  if (model.cost_unit === "token") {
+    if (model.input_cost_rmb == null || model.output_cost_rmb == null) {
+      return { sellable: false, sale_points: null, sale_unit: null, reason: "cost_missing" };
+    }
+    return { sellable: true, sale_points: null, sale_unit: "token", reason: null };
+  }
+  if (model.model_type === "chat") {
+    return { sellable: false, sale_points: null, sale_unit: null, reason: "cost_missing" };
+  }
   if (model.cost_rmb == null || model.cost_rmb <= 0 || model.cost_unit == null) {
+    return { sellable: false, sale_points: null, sale_unit: null, reason: "cost_missing" };
+  }
+  if (model.model_type === "video" && model.cost_unit !== "per_second" && model.cost_unit !== "per_request") {
     return { sellable: false, sale_points: null, sale_unit: null, reason: "cost_missing" };
   }
   const rate = maxActivePointsPerRmb(plans);
@@ -137,6 +185,7 @@ export function planCatalogSync(previousIds: string[], upstreamRows: Record<stri
 
 export function reservedProxyPoints(salePoints: number, saleUnit: CostUnit, duration: number | null): number | null {
   if (!(salePoints > 0)) return null;
+  if (saleUnit === "token") return null;
   if (saleUnit === "per_request") return Math.ceil(salePoints);
   if (duration == null || !Number.isInteger(duration) || duration <= 0) return null;
   return Math.ceil(salePoints * duration);
@@ -145,8 +194,17 @@ export function reservedProxyPoints(salePoints: number, saleUnit: CostUnit, dura
 export function settlementForUpstreamStatus(status: string): "charge" | "refund" | "hold" {
   const token = status.trim().toLowerCase();
   if (token === "succeeded" || token === "success") return "charge";
-  if (token === "failed" || token === "failure" || token === "violation" || token === "error") return "refund";
+  if (token === "failed" || token === "failure" || token === "violation" || token === "error" || token === "cancelled" || token === "canceled") {
+    return "refund";
+  }
   return "hold";
+}
+
+export function refundStatus(status: string): "failed" | "violation" | "cancelled" {
+  const token = status.trim().toLowerCase();
+  if (token === "violation") return "violation";
+  if (token === "cancelled" || token === "canceled") return "cancelled";
+  return "failed";
 }
 
 export function buildProxyForwardBody(body: Record<string, unknown>): Record<string, unknown> | null {
@@ -156,6 +214,7 @@ export function buildProxyForwardBody(body: Record<string, unknown>): Record<str
   delete forwarded.api_key;
   delete forwarded.apiKey;
   delete forwarded.authorization;
+  delete forwarded.request_id;
   return forwarded;
 }
 
@@ -167,18 +226,17 @@ export function toSeoRecord(model: SyncedModel): Record<string, unknown> {
     status: model.upstream_status,
     capabilities: model.capabilities,
     sellable: model.sellable,
-    sale_points: model.sale_points,
     sale_unit: model.sale_unit,
     owned_by: model.owned_by,
   };
 }
 
-export function hideUnavailablePublicModels<T extends { id: string }>(
+export function keepSellablePublicModels<T extends { id: string }>(
   models: T[],
-  synced: Array<Pick<SyncedModel, "model_id" | "upstream_status">>
+  synced: Array<Pick<SyncedModel, "model_id" | "upstream_status" | "sellable">>
 ): T[] {
-  const blocked = new Set(
-    synced.filter((row) => row.upstream_status === "delisted" || row.upstream_status === "maintenance").map((row) => row.model_id)
+  const allowed = new Set(
+    synced.filter((row) => row.sellable && row.upstream_status === "available").map((row) => row.model_id)
   );
-  return models.filter((model) => !blocked.has(model.id));
+  return models.filter((model) => allowed.has(model.id));
 }

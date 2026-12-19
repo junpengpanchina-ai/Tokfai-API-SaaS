@@ -17,6 +17,8 @@ alter table public.grsai_synced_models add column if not exists upstream_status 
 alter table public.grsai_synced_models add column if not exists capabilities jsonb not null default '{}'::jsonb;
 alter table public.grsai_synced_models add column if not exists cost_rmb numeric(16, 6);
 alter table public.grsai_synced_models add column if not exists cost_unit text;
+alter table public.grsai_synced_models add column if not exists input_cost_rmb numeric(16, 6);
+alter table public.grsai_synced_models add column if not exists output_cost_rmb numeric(16, 6);
 alter table public.grsai_synced_models add column if not exists sale_points numeric(16, 6);
 alter table public.grsai_synced_models add column if not exists sale_unit text;
 alter table public.grsai_synced_models add column if not exists sellable boolean not null default false;
@@ -56,6 +58,49 @@ revoke all on table public.grsai_proxy_jobs from public, anon, authenticated;
 grant all on table public.grsai_synced_models to service_role;
 grant all on table public.grsai_proxy_jobs to service_role;
 
+create table if not exists public.grsai_catalog_sync_lock (
+  id text primary key
+);
+insert into public.grsai_catalog_sync_lock (id) values ('default') on conflict (id) do nothing;
+alter table public.grsai_catalog_sync_lock add column if not exists locked_until timestamptz;
+alter table public.grsai_catalog_sync_lock enable row level security;
+revoke all on table public.grsai_catalog_sync_lock from public, anon, authenticated;
+grant all on table public.grsai_catalog_sync_lock to service_role;
+
+create or replace function public.try_grsai_catalog_sync_lock()
+returns boolean
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  v_updated int;
+begin
+  update public.grsai_catalog_sync_lock
+  set locked_until = now() + interval '5 minutes'
+  where id = 'default'
+    and (locked_until is null or locked_until < now());
+  get diagnostics v_updated = row_count;
+  return v_updated = 1;
+end;
+$$;
+
+create or replace function public.release_grsai_catalog_sync_lock()
+returns void
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+begin
+  update public.grsai_catalog_sync_lock set locked_until = null where id = 'default';
+end;
+$$;
+
+revoke all on function public.try_grsai_catalog_sync_lock() from public, anon, authenticated;
+revoke all on function public.release_grsai_catalog_sync_lock() from public, anon, authenticated;
+grant execute on function public.try_grsai_catalog_sync_lock() to service_role;
+grant execute on function public.release_grsai_catalog_sync_lock() to service_role;
+
 create or replace function public.reserve_grsai_proxy_credits(
   p_user_id uuid,
   p_api_key_id uuid,
@@ -80,6 +125,7 @@ begin
   if p_points is null or p_points <= 0 then
     raise exception 'invalid_reserve_amount' using errcode = '22023';
   end if;
+  perform pg_advisory_xact_lock(hashtext(p_user_id::text), hashtext(p_idempotency_key));
   select * into v_existing
   from public.grsai_proxy_jobs
   where user_id = p_user_id and idempotency_key = p_idempotency_key
@@ -170,7 +216,7 @@ declare
   v_refund numeric;
   v_balance numeric;
 begin
-  if p_status not in ('failed', 'violation') then
+  if p_status not in ('failed', 'violation', 'cancelled') then
     raise exception 'invalid_refund_status' using errcode = '22023';
   end if;
   select * into v_job from public.grsai_proxy_jobs where id = p_job_id for update;

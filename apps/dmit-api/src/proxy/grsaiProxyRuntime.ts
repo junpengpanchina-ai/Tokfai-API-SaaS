@@ -7,8 +7,9 @@ import { supabase } from "../supabase.js";
 import type { RechargePlanRateInput } from "../video/videoProfit.js";
 import {
   buildProxyForwardBody,
-  hideUnavailablePublicModels,
+  keepSellablePublicModels,
   planCatalogSync,
+  refundStatus,
   reservedProxyPoints,
   settlementForUpstreamStatus,
   toSeoRecord,
@@ -18,6 +19,7 @@ import {
 
 const SYNC_INTERVAL_MS = 10 * 60 * 1000;
 let syncStarted = false;
+let syncInFlight = false;
 
 function rootBase(): string {
   return env.GRSAI_BASE_URL.replace(/\/+$/, "").replace(/\/v1$/, "");
@@ -29,36 +31,48 @@ async function loadPlans(): Promise<RechargePlanRateInput[]> {
 }
 
 export async function syncGrsaiCatalog(fetcher: typeof fetch = fetch): Promise<{ ok: boolean; upserted: number; delisted: number }> {
-  const response = await fetcher(`${rootBase()}/v1/models`, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${env.GRSAI_API_KEY}` },
-  });
-  if (!response.ok) return { ok: false, upserted: 0, delisted: 0 };
-  const parsed = (await response.json()) as { data?: Array<Record<string, unknown>> };
-  const rows = Array.isArray(parsed.data) ? parsed.data : [];
-  const { data: previous, error: readError } = await supabase().from("grsai_synced_models").select("model_id");
-  if (readError) return { ok: false, upserted: 0, delisted: 0 };
-  const plan = planCatalogSync(
-    (previous ?? []).map((row) => String((row as { model_id: string }).model_id)),
-    rows,
-    await loadPlans()
-  );
-  const now = new Date().toISOString();
-  if (plan.upserts.length) {
-    const { error } = await supabase().from("grsai_synced_models").upsert(
-      plan.upserts.map((model) => ({ ...model, synced_at: now })),
-      { onConflict: "model_id" }
+  if (syncInFlight) return { ok: false, upserted: 0, delisted: 0 };
+  syncInFlight = true;
+  let locked = false;
+  try {
+    const lock = await supabase().rpc("try_grsai_catalog_sync_lock");
+    if (lock.error || lock.data !== true) return { ok: false, upserted: 0, delisted: 0 };
+    locked = true;
+    const response = await fetcher(`${rootBase()}/v1/models`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${env.GRSAI_API_KEY}` },
+    });
+    if (!response.ok) return { ok: false, upserted: 0, delisted: 0 };
+    const parsed = (await response.json()) as { data?: Array<Record<string, unknown>> };
+    const rows = Array.isArray(parsed.data) ? parsed.data : [];
+    if (rows.length === 0) return { ok: false, upserted: 0, delisted: 0 };
+    const { data: previous, error: readError } = await supabase().from("grsai_synced_models").select("model_id");
+    if (readError) return { ok: false, upserted: 0, delisted: 0 };
+    const plan = planCatalogSync(
+      (previous ?? []).map((row) => String((row as { model_id: string }).model_id)),
+      rows,
+      await loadPlans()
     );
-    if (error) return { ok: false, upserted: 0, delisted: 0 };
+    const now = new Date().toISOString();
+    if (plan.upserts.length) {
+      const { error } = await supabase().from("grsai_synced_models").upsert(
+        plan.upserts.map((model) => ({ ...model, synced_at: now })),
+        { onConflict: "model_id" }
+      );
+      if (error) return { ok: false, upserted: 0, delisted: 0 };
+    }
+    if (plan.delisted.length) {
+      const { error } = await supabase()
+        .from("grsai_synced_models")
+        .update({ upstream_status: "delisted", sellable: false, synced_at: now })
+        .in("model_id", plan.delisted);
+      if (error) return { ok: false, upserted: plan.upserts.length, delisted: 0 };
+    }
+    return { ok: true, upserted: plan.upserts.length, delisted: plan.delisted.length };
+  } finally {
+    if (locked) await supabase().rpc("release_grsai_catalog_sync_lock");
+    syncInFlight = false;
   }
-  if (plan.delisted.length) {
-    const { error } = await supabase()
-      .from("grsai_synced_models")
-      .update({ upstream_status: "delisted", sellable: false, synced_at: now })
-      .in("model_id", plan.delisted);
-    if (error) return { ok: false, upserted: plan.upserts.length, delisted: 0 };
-  }
-  return { ok: true, upserted: plan.upserts.length, delisted: plan.delisted.length };
 }
 
 export function startGrsaiCatalogSyncLoop(): void {
@@ -76,18 +90,29 @@ export function startGrsaiCatalogSyncLoop(): void {
 }
 
 export async function filterSyncedPublicModels<T extends { id: string }>(models: T[]): Promise<T[]> {
-  const { data, error } = await supabase().from("grsai_synced_models").select("model_id, upstream_status");
+  const { data, error } = await supabase().from("grsai_synced_models").select("model_id, upstream_status, sellable");
   if (error || !data) return models;
-  return hideUnavailablePublicModels(models, data as Array<Pick<SyncedModel, "model_id" | "upstream_status">>);
+  if (data.length === 0) return models;
+  return keepSellablePublicModels(models, data as Array<Pick<SyncedModel, "model_id" | "upstream_status" | "sellable">>);
 }
 
 export async function listSeoCatalog(): Promise<Record<string, unknown>[]> {
   const { data, error } = await supabase()
     .from("grsai_synced_models")
-    .select("model_id, display_name, owned_by, model_type, upstream_status, capabilities, cost_rmb, cost_unit, sale_points, sale_unit, sellable")
+    .select("model_id, display_name, owned_by, model_type, upstream_status, capabilities, sale_unit, sellable")
+    .eq("sellable", true)
+    .eq("upstream_status", "available")
     .order("model_id", { ascending: true });
   if (error || !data) return [];
-  return (data as SyncedModel[]).map(toSeoRecord);
+  const { data: visibleRows } = await supabase().from("models").select("id, visible, enabled");
+  const hidden = new Set(
+    ((visibleRows ?? []) as Array<{ id: string; visible: boolean | null; enabled: boolean | null }>)
+      .filter((row) => row.visible === false || row.enabled === false)
+      .map((row) => row.id)
+  );
+  return (data as SyncedModel[])
+    .filter((model) => model.sellable && model.upstream_status === "available" && !hidden.has(model.model_id))
+    .map(toSeoRecord);
 }
 
 async function loadSyncedModel(modelId: string): Promise<SyncedModel | null> {
@@ -110,11 +135,14 @@ export async function createProxyGeneration(input: {
   if (!forwarded) throw new ApiError({ status: 400, message: "model is required.", code: "missing_model" });
   const modelId = String(forwarded.model);
   const model = await loadSyncedModel(modelId);
-  if (!model || model.model_type === "chat") {
+  if (!model) {
     throw new ApiError({ status: 404, message: "That model is not available on the generate proxy.", code: "model_not_found" });
   }
   if (model.upstream_status !== "available") {
     throw new ApiError({ status: 409, message: "That model is not available.", code: model.upstream_status });
+  }
+  if (model.sale_unit === "token" || model.model_type === "chat") {
+    throw new ApiError({ status: 400, message: "Text models use the existing chat billing path.", code: "chat_uses_token_billing" });
   }
   if (!model.sellable || model.sale_points == null || model.sale_unit == null || model.cost_rmb == null) {
     throw new ApiError({ status: 400, message: "That model has no sellable cost.", code: "cost_missing" });
@@ -141,7 +169,10 @@ export async function createProxyGeneration(input: {
   }
   const payload = reserved.data as { id?: string; replayed?: boolean; upstream_job_id?: string | null; status?: string };
   if (payload.replayed) {
-    return { id: payload.upstream_job_id ?? payload.id, status: payload.status ?? "running", replayed: true };
+    const existing = await supabase().from("grsai_proxy_jobs").select("result_payload, upstream_job_id, status").eq("id", payload.id ?? "").maybeSingle();
+    const stored = existing.data?.result_payload;
+    if (stored && typeof stored === "object") return stored as Record<string, unknown>;
+    return { id: payload.upstream_job_id ?? payload.id, status: payload.status ?? "reserved", replayed: true };
   }
 
   const fetcher = input.fetcher ?? fetch;
@@ -167,13 +198,7 @@ export async function createProxyGeneration(input: {
     }
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    await supabase().rpc("refund_grsai_proxy_credits", {
-      p_job_id: jobId,
-      p_status: "failed",
-      p_error_code: "upstream_submit_failed",
-      p_result: {},
-    });
-    throw new ApiError({ status: 502, message: "Upstream generation failed.", code: "upstream_submit_failed" });
+    throw new ApiError({ status: 502, message: "Upstream generation status is unknown.", code: "upstream_submit_unknown" });
   }
 
   const upstreamId = typeof upstreamBody.id === "string" ? upstreamBody.id : null;
@@ -185,8 +210,8 @@ export async function createProxyGeneration(input: {
   } else if (decision === "refund") {
     await supabase().rpc("refund_grsai_proxy_credits", {
       p_job_id: jobId,
-      p_status: status.toLowerCase() === "violation" ? "violation" : "failed",
-      p_error_code: status.toLowerCase() === "violation" ? "violation" : "upstream_failed",
+      p_status: refundStatus(status),
+      p_error_code: refundStatus(status),
       p_result: upstreamBody,
     });
   }
@@ -204,7 +229,10 @@ export async function readProxyResult(input: {
   const byLocal = byUpstream.data
     ? byUpstream
     : await supabase().from("grsai_proxy_jobs").select("*").eq("user_id", input.userId).eq("id", id).maybeSingle();
-  const job = byLocal.data as {
+  const byRequest = byLocal.data
+    ? byLocal
+    : await supabase().from("grsai_proxy_jobs").select("*").eq("user_id", input.userId).eq("idempotency_key", id).maybeSingle();
+  const job = byRequest.data as {
     id: string;
     upstream_job_id: string | null;
     status: string;
@@ -213,8 +241,9 @@ export async function readProxyResult(input: {
   } | null;
   if (!job) throw new ApiError({ status: 404, message: "Result was not found.", code: "result_not_found" });
   if (job.settled_at && job.result_payload) return job.result_payload;
+  if (!job.upstream_job_id) return job.result_payload ?? { id: job.id, status: job.status };
 
-  const upstreamId = job.upstream_job_id ?? id;
+  const upstreamId = job.upstream_job_id;
   const fetcher = input.fetcher ?? fetch;
   const response = await fetcher(`${rootBase()}/v1/api/result?id=${encodeURIComponent(upstreamId)}`, {
     method: "GET",
@@ -229,8 +258,8 @@ export async function readProxyResult(input: {
   } else if (decision === "refund") {
     await supabase().rpc("refund_grsai_proxy_credits", {
       p_job_id: job.id,
-      p_status: status.toLowerCase() === "violation" ? "violation" : "failed",
-      p_error_code: status.toLowerCase() === "violation" ? "violation" : "upstream_failed",
+      p_status: refundStatus(status),
+      p_error_code: refundStatus(status),
       p_result: body,
     });
   } else {
