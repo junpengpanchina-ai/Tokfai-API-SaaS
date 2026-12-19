@@ -3,6 +3,7 @@ import { serve } from "@hono/node-server";
 import { buildApp } from "./app.js";
 import { env, grsaiUpstreamTarget, maskSecret } from "./env.js";
 import { startImageCostReconcileLoop } from "./images/costReconcile.js";
+import { startGrsaiCatalogSyncLoop } from "./proxy/grsaiProxyRuntime.js";
 import { log } from "./logger.js";
 import { closeRedis, initRedis } from "./redis/client.js";
 import { warnSupabaseAdminConfig } from "./supabase.js";
@@ -15,6 +16,7 @@ const app = buildApp();
 
 // P961 — background reconcile for timeout_pending / hard-timeout image jobs.
 startImageCostReconcileLoop();
+startGrsaiCatalogSyncLoop();
 
 const port = env.PORT;
 const hostname = process.env.HOST?.trim() || "127.0.0.1";

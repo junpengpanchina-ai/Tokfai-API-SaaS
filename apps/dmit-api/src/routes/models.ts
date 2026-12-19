@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { listCatalogModels } from "../catalog/modelCatalog.js";
 import { scrubPublicModelsPayload } from "../catalog/publicModelsListFilter.js";
 import { listPublicVideoModels } from "../video/videoDb.js";
+import { filterSyncedPublicModels } from "../proxy/grsaiProxyRuntime.js";
 import { buildModelsListPayload, toCodexModelsList } from "./modelsListCompat.js";
 
 /**
@@ -14,9 +15,9 @@ import { buildModelsListPayload, toCodexModelsList } from "./modelsListCompat.js
 export const modelRoutes = new Hono();
 
 modelRoutes.get("/v1/models", async (c) => {
-  const payload = buildModelsListPayload(await listCatalogModels());
+  const payload = buildModelsListPayload(await filterSyncedPublicModels(await listCatalogModels()));
   try {
-    const videos = toCodexModelsList(await listPublicVideoModels());
+    const videos = await filterSyncedPublicModels(toCodexModelsList(await listPublicVideoModels()));
     payload.data.push(...videos);
     payload.models.push(...videos);
   } catch {
