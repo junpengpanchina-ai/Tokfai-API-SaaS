@@ -2,6 +2,11 @@
 -- TOK-GRSAI-UNIVERSAL-PROXY-01
 -- Synced GRSAI catalog and generic generate/result jobs.
 -- Does not alter recharge, API keys, or chat settlement.
+--
+-- Apply once in the Supabase SQL Editor as a single script.
+-- Keep this begin/commit pair. Do not split the file.
+-- Production DMIT uses SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY over REST.
+-- Do not add DB_URL, and do not use the service role key as a database password.
 -- =============================================================================
 
 begin;
